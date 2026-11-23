@@ -19,10 +19,18 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Consulta un LLM vía el conector multi-proveedor.")
     ap.add_argument("prompt")
     ap.add_argument("--provider", help="forzar un proveedor (sin fallback)")
+    ap.add_argument("--var", action="append", default=[], metavar="CLAVE=VALOR",
+                    help="variable del template de sistema (se puede repetir)")
     ap.add_argument("--max-tokens", type=int, default=1024)
     ap.add_argument("--stream", action="store_true", help="mostrar la respuesta a medida que llega")
     ap.add_argument("--env", default=str(DEFAULT_ENV_FILE), help="archivo .env a leer")
     args = ap.parse_args(argv)
+    variables = {}
+    for item in args.var:
+        key, separator, value = item.partition("=")
+        if not separator or not key.strip():
+            ap.error(f"--var debe tener el formato CLAVE=VALOR: {item!r}")
+        variables[key.strip()] = value
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     # Configuración: el .env como base; las variables exportadas en la shell lo pisan.
@@ -35,13 +43,15 @@ def main(argv: list[str] | None = None) -> int:
     
     try:
         if args.stream:
-            stream = client.stream(args.prompt, max_tokens=args.max_tokens, provider=args.provider)
+            stream = client.stream(args.prompt, variables=variables, max_tokens=args.max_tokens,
+                                   provider=args.provider)
             for texto in stream:
                 print(texto, end="", flush=True)
             print()
             r = stream.response
         else:
-            r = client.complete(args.prompt, max_tokens=args.max_tokens, provider=args.provider)
+            r = client.complete(args.prompt, variables=variables, max_tokens=args.max_tokens,
+                                provider=args.provider)
     except LLMError as e:
         print(f"ERROR: {e}")
         return 1

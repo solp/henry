@@ -16,8 +16,8 @@ Distribución del paquete `llm`:
     anthropic_provider.py  -> AnthropicProvider
 El paquete no lee variables de entorno: recibe la configuración como un dict. De
 dónde sale (un .env, os.environ, un test) lo decide quien lo usa (ver ../main.py).
-`from_settings` carga el prompt de sistema de prompts/ con ../config/config.py, y
-el cliente lo usa en todas las llamadas: no se puede pasar otro por llamada.
+`from_settings` carga el template de sistema versionado de llm/prompts/ y, en cada
+llamada, arma el system final con las `variables` recibidas. No se puede pasar otro.
 
 Uso rápido (con src/ en el path):
     from llm.client import LLMClient
@@ -61,6 +61,7 @@ from .errors import (  # noqa: F401  (re-exportados para quien importe este mód
     ConfigError,
     LLMError,
     LLMTimeoutError,
+    PromptVariablesError,
     ProviderUnavailableError,
     RateLimitError,
     RefusalError,
@@ -68,6 +69,7 @@ from .errors import (  # noqa: F401  (re-exportados para quien importe este mód
     http_errors,
     map_sdk_error,
 )
+from .prompt_template import PromptTemplate
 from .provider import (  # noqa: F401  (re-exportados)
     DEFAULT_MODELS,
     DEFAULT_PRICING,
@@ -212,7 +214,8 @@ class LLMClient:
         self.max_cost_per_request_usd = max_cost_per_request_usd
         self.budget_usd = budget_usd
         self.slow_call_ms = slow_call_ms
-        self._system_prompt = system_prompt
+        # Valida el template al crear el cliente: un template roto rompe al iniciar.
+        self._system_template = PromptTemplate(system_prompt) if system_prompt else None
         self._sleep = sleep
         self._clock = clock
         self.spent_usd = 0.0
@@ -309,15 +312,26 @@ class LLMClient:
     # -- API pública ----------------------------------------------------------
     @property
     def system_prompt(self) -> str | None:
-        """Prompt de sistema que se envía en todas las llamadas (solo lectura)."""
-        return self._system_prompt
+        """Template de sistema en uso, sin completar (solo lectura)."""
+        return self._system_template.text if self._system_template else None
+
+    @property
+    def system_prompt_variables(self) -> frozenset[str]:
+        """Variables que hay que pasar en cada llamada."""
+        return self._system_template.variables if self._system_template else frozenset()
+
+    def _render_system(self, variables: Mapping[str, Any] | None) -> str | None:
+        # Sin template (system opcional) no hay nada que completar.
+        return self._system_template.render(variables) if self._system_template else None
 
     #TODO: idempotencia por id y el cliente deberia validar su payload
-    def complete(self, prompt: str, *, max_tokens: int = 1024,
-                 temperature: float | None = None, provider: str | None = None) -> LLMResponse:
-        """Pide el mensaje completo. Recorre los proveedores en orden: reintenta los
-        errores transitorios y, si un proveedor no responde, pasa al siguiente."""
-        system = self._system_prompt
+    def complete(self, prompt: str, *, variables: Mapping[str, Any] | None = None,
+                 max_tokens: int = 1024, temperature: float | None = None,
+                 provider: str | None = None) -> LLMResponse:
+        """Pide el mensaje completo. `variables` completa el template de sistema.
+        Recorre los proveedores en orden: reintenta los errores transitorios y,
+        si un proveedor no responde, pasa al siguiente."""
+        system = self._render_system(variables)
         errors: list[LLMError] = []
         for p in self._providers_to_try(self._candidates(provider), errors):
             price = self.pricing[p.model]
@@ -329,16 +343,18 @@ class LLMClient:
                 return resp
         raise self._final_error(errors)
 
-    def stream(self, prompt: str, *, max_tokens: int = 1024,
-               temperature: float | None = None, provider: str | None = None) -> LLMStream:
-        """Pide la respuesta de a fragmentos.
+    def stream(self, prompt: str, *, variables: Mapping[str, Any] | None = None,
+               max_tokens: int = 1024, temperature: float | None = None,
+               provider: str | None = None) -> LLMStream:
+        """Pide la respuesta de a fragmentos. `variables` completa el template de sistema.
 
         Reintenta y pasa al siguiente proveedor solo ANTES del primer fragmento.
         Después lanza el error, y lo recibido queda en `stream.text`, para no
         mezclar dos respuestas distintas.
         """
         candidates = self._candidates(provider)
-        return LLMStream(self._stream(candidates, prompt, self._system_prompt, max_tokens, temperature))
+        system = self._render_system(variables)  # si faltan variables, falla acá y no al iterar
+        return LLMStream(self._stream(candidates, prompt, system, max_tokens, temperature))
 
     def reset_circuit(self, provider: str) -> None:
         """Cierra el circuito a mano, por ejemplo cuando se agotaron las aperturas."""

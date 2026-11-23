@@ -1,7 +1,8 @@
-"""Configuración por variables de entorno (.env) y prompts de sistema (prompts/)."""
+"""Configuración por variables de entorno (.env) y templates de sistema (llm/prompts/)."""
 
 from __future__ import annotations
 
+import ast
 import logging
 from pathlib import Path
 from typing import Mapping
@@ -11,8 +12,9 @@ from llm.errors import ConfigError
 # src/config/.env  (copiar desde src/config/.env.example)
 DEFAULT_ENV_FILE = Path(__file__).resolve().parent / ".env"
 
-# project/prompts/<archivo>, elegido con LLM_SYSTEM_PROMPT_FILE
-PROMPTS_DIR = Path(__file__).resolve().parents[2] / "prompts"
+# src/llm/prompts/<archivo versionado>, elegido con LLM_SYSTEM_PROMPT_FILE
+PROMPTS_DIR = Path(__file__).resolve().parents[1] / "llm" / "prompts"
+TEMPLATE_VARIABLE = "TEMPLATE"  # nombre de la constante en los prompts .py
 SYSTEM_PROMPT_FILE_KEY = "LLM_SYSTEM_PROMPT_FILE"
 DEFAULT_SYSTEM_PROMPT_FILE = "default.md"
 REQUIRES_SYSTEM_PROMPT_KEY = "REQUIRES_SYSTEM_PROMPT"
@@ -34,9 +36,29 @@ def requires_system_prompt(settings: Mapping[str, str]) -> bool:
     raise ConfigError(f"valor inválido para {REQUIRES_SYSTEM_PROMPT_KEY}={raw!r}")
 
 
+def _read_template(path: Path) -> str:
+    """Lee un .txt/.md tal cual. De un .py toma `TEMPLATE` sin ejecutar el archivo."""
+    source = path.read_text(encoding="utf-8")
+    if path.suffix != ".py":
+        return source.strip()
+    template = None
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+        elif isinstance(node, ast.AnnAssign):
+            target, value = node.target, node.value
+        else:
+            continue
+        if isinstance(target, ast.Name) and target.id == TEMPLATE_VARIABLE:
+            template = value
+    if not (isinstance(template, ast.Constant) and isinstance(template.value, str)):
+        raise ConfigError(f"{path.name} debe definir {TEMPLATE_VARIABLE} como un texto fijo")
+    return template.value.strip()
+
+
 def load_system_prompt(settings: Mapping[str, str],
                        prompts_dir: str | Path | None = None) -> str | None:
-    """Devuelve el prompt de sistema de prompts/, o None si no hay uno y no es obligatorio.
+    """Devuelve el template de sistema de llm/prompts/, o None si no hay uno y no es obligatorio.
 
     Con REQUIRES_SYSTEM_PROMPT=true, un prompt inexistente o vacío lanza ConfigError.
     """
@@ -54,8 +76,8 @@ def load_system_prompt(settings: Mapping[str, str],
             log.warning("no existe el prompt %r en %s: se continúa sin system", name, base)
         return None
     try:
-        text = path.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError) as e:
+        text = _read_template(path)
+    except (OSError, SyntaxError, ValueError) as e:  # ValueError incluye errores de encoding
         raise ConfigError(f"no se pudo leer el prompt {name!r}: {e}") from e
     if not text:
         if required:

@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from llm import client as lc  # noqa: E402
 from llm.anthropic_provider import AnthropicProvider  # noqa: E402
+from llm.prompt_template import PromptTemplate  # noqa: E402
 from config.config import (  # noqa: E402
     REQUIRES_SYSTEM_PROMPT_KEY,
     SYSTEM_PROMPT_FILE_KEY,
@@ -1619,6 +1620,185 @@ class SystemPromptCLITests(unittest.TestCase):
     def test_invalid_requires_value_returns_2(self):
         code, _, a = self.run_cli("soporte.md", [ok()], required="ture")
         self.assertEqual((code, a), (2, None))
+
+
+    def test_var_arguments_complete_template(self):
+        (self.prompts / "v.py").write_text('TEMPLATE = "Soporte de {empresa}, {prioridad}"', encoding="utf-8")
+        code, _, a = self.run_cli("v.py", [ok()], "--var", "empresa=Acme", "--var", "prioridad=a=b")
+        self.assertEqual((code, a.system), (0, "Soporte de Acme, a=b"))
+
+    def test_missing_var_returns_1_without_calling(self):
+        (self.prompts / "v.py").write_text('TEMPLATE = "Soporte de {empresa}"', encoding="utf-8")
+        code, out, a = self.run_cli("v.py", [ok()])
+        self.assertEqual((code, a.calls), (1, 0))
+        self.assertIn("empresa", out)
+
+    def test_invalid_var_format_exits_2(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            self.run_cli("soporte.md", [ok()], "--var", "sin-igual")
+        self.assertEqual(cm.exception.code, 2)
+
+
+class PromptTemplateTests(unittest.TestCase):
+    def test_renders_variables(self):
+        t = PromptTemplate("Soporte de {empresa}, prioridad {prioridad}")
+        self.assertEqual(t.variables, {"empresa", "prioridad"})
+        self.assertEqual(t.render({"empresa": "Acme", "prioridad": 1}), "Soporte de Acme, prioridad 1")
+
+    def test_repeated_variable(self):
+        self.assertEqual(PromptTemplate("{a} y {a}").render({"a": "x"}), "x y x")
+
+    def test_list_is_joined_with_commas(self):
+        t = PromptTemplate("Categorias: {categorias}")
+        self.assertEqual(t.render({"categorias": ["billing", "technical"]}), "Categorias: billing, technical")
+        self.assertEqual(t.render({"categorias": ("a", "b")}), "Categorias: a, b")
+
+    def test_without_variables(self):
+        self.assertEqual(PromptTemplate("Fijo").render(), "Fijo")
+
+    def test_missing_variable_fails(self):
+        with self.assertRaisesRegex(lc.PromptVariablesError, "faltan: b"):
+            PromptTemplate("{a} {b}").render({"a": 1})
+
+    def test_none_counts_as_missing(self):
+        with self.assertRaisesRegex(lc.PromptVariablesError, "faltan: a"):
+            PromptTemplate("{a}").render({"a": None})
+
+    def test_unknown_variable_fails(self):
+        with self.assertRaisesRegex(lc.PromptVariablesError, "no existen en el template: z"):
+            PromptTemplate("{a}").render({"a": 1, "z": 2})
+
+    def test_empty_values_are_allowed(self):
+        self.assertEqual(PromptTemplate("[{a}]").render({"a": ""}), "[]")
+        self.assertEqual(PromptTemplate("[{a}]").render({"a": 0}), "[0]")
+
+    def test_value_with_braces_is_not_interpreted(self):
+        t = PromptTemplate("{a} {b}")
+        self.assertEqual(t.render({"a": "{b}", "b": "{a.__class__}"}), "{b} {a.__class__}")
+
+    def test_literal_braces(self):
+        t = PromptTemplate('JSON: {{"x": {valor}}}')
+        self.assertEqual(t.variables, {"valor"})
+        self.assertEqual(t.render({"valor": 1}), 'JSON: {"x": 1}')
+
+    def test_invalid_templates_fail(self):
+        for text in ("{", "}", "{}", "{0}", "{a.b}", "{a[0]}", "{a!r}", "{a:>3}", "{a b}"):
+            with self.subTest(text=text), self.assertRaises(lc.ConfigError):
+                PromptTemplate(text)
+
+    def test_project_system_v3_has_no_ticket(self):
+        text = load_system_prompt({SYSTEM_PROMPT_FILE_KEY: "system_v3.py"})
+        variables = PromptTemplate(text).variables
+        self.assertIn("empresa", variables)
+        self.assertNotIn("ticket_texto", variables)
+
+
+class PythonTemplateFileTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.prompts = Path(tmp.name)
+
+    def load(self, source):
+        (self.prompts / "v.py").write_text(source, encoding="utf-8")
+        return load_system_prompt({SYSTEM_PROMPT_FILE_KEY: "v.py"}, self.prompts)
+
+    def test_reads_template_constant(self):
+        self.assertEqual(self.load('TEMPLATE = """Hola {a}\n"""\n'), "Hola {a}")
+
+    def test_reads_annotated_constant(self):
+        self.assertEqual(self.load('TEMPLATE: str = "Hola"'), "Hola")
+
+    def test_does_not_execute_file(self):
+        marker = self.prompts / "ejecutado"
+        self.assertEqual(self.load(f'open({str(marker)!r}, "w")\nTEMPLATE = "Hola"'), "Hola")
+        self.assertFalse(marker.exists())
+
+    def test_invalid_python_files_fail(self):
+        for source in ("OTRO = 'x'", "TEMPLATE = 1", "TEMPLATE = 'a'.upper()", "TEMPLATE = f'{1}'", "TEMPLATE ="):
+            with self.subTest(source=source), self.assertRaises(lc.ConfigError):
+                self.load(source)
+
+    def test_empty_template_is_none_when_optional(self):
+        self.assertIsNone(self.load('TEMPLATE = "  "'))
+
+
+class ClientTemplateTests(unittest.TestCase):
+    TEMPLATE = "Soporte de {empresa}. Prioridad: {prioridad}"
+    VALUES = {"empresa": "Acme", "prioridad": "alta"}
+    FINAL = "Soporte de Acme. Prioridad: alta"
+
+    def client(self, *providers, **kw):
+        return make_client(*providers, system_prompt=self.TEMPLATE, **kw)
+
+    def test_complete_builds_final_system(self):
+        a = SystemPromptCLITests.Capturing("a", script=[ok()])
+        self.client(a).complete("mi ticket", variables=self.VALUES)
+        self.assertEqual(a.system, self.FINAL)
+
+    def test_each_call_uses_its_variables(self):
+        a = SystemPromptCLITests.Capturing("a", script=[ok(), ok()])
+        c = self.client(a)
+        c.complete("hi", variables=self.VALUES)
+        c.complete("hi", variables={"empresa": "Otra", "prioridad": "baja"})
+        self.assertEqual(a.system, "Soporte de Otra. Prioridad: baja")
+        self.assertEqual(c.system_prompt, self.TEMPLATE)
+
+    def test_stream_builds_final_system(self):
+        a = SystemPromptCLITests.Capturing("a", script=[["ok"]])
+        list(self.client(a).stream("hi", variables=self.VALUES))
+        self.assertEqual(a.system, self.FINAL)
+
+    def test_retry_and_fallback_use_same_final_system(self):
+        a = SystemPromptCLITests.Capturing("a", script=[lc.ProviderUnavailableError("503"), lc.AuthError("x")])
+        b = SystemPromptCLITests.Capturing("b", script=[ok()])
+        self.client(a, b).complete("hi", variables=self.VALUES)
+        self.assertEqual((a.calls, a.system, b.system), (2, self.FINAL, self.FINAL))
+
+    def test_user_message_stays_out_of_system(self):
+        a = FakeProvider("a", script=[ok()])
+        with mock.patch.object(a, "complete", wraps=a.complete) as call:
+            self.client(a).complete("mi ticket", variables=self.VALUES)
+        self.assertEqual(call.call_args.args, ("mi ticket",))
+        self.assertNotIn("mi ticket", call.call_args.kwargs["system"])
+
+    def test_missing_variable_fails_before_calling(self):
+        a = FakeProvider("a", script=[ok()])
+        with self.assertRaises(lc.PromptVariablesError):
+            self.client(a).complete("hi", variables={"empresa": "Acme"})
+        self.assertEqual(a.calls, 0)
+
+    def test_stream_missing_variable_fails_immediately(self):
+        a = FakeProvider("a", script=[["ok"]])
+        with self.assertRaises(lc.PromptVariablesError):
+            self.client(a).stream("hi")
+        self.assertEqual(a.calls, 0)
+
+    def test_unknown_variable_fails_before_calling(self):
+        a = FakeProvider("a", script=[ok()])
+        with self.assertRaises(lc.PromptVariablesError):
+            self.client(a).complete("hi", variables={**self.VALUES, "emprsa": "x"})
+        self.assertEqual(a.calls, 0)
+
+    def test_without_template_variables_are_ignored(self):
+        a = SystemPromptCLITests.Capturing("a", script=[ok()])
+        make_client(a).complete("hi", variables={"x": 1})
+        self.assertIsNone(a.system)
+
+    def test_exposes_required_variables(self):
+        self.assertEqual(self.client(FakeProvider("a")).system_prompt_variables, {"empresa", "prioridad"})
+        self.assertEqual(make_client(FakeProvider("a")).system_prompt_variables, frozenset())
+
+    def test_invalid_template_fails_at_startup(self):
+        with self.assertRaises(lc.ConfigError):
+            make_client(FakeProvider("a"), system_prompt="{a.b}")
+
+    def test_budget_counts_final_system(self):
+        a, b = FakeProvider("a", script=[ok()]), FakeProvider("b", script=[ok()])
+        c = make_client(a, b, system_prompt="{texto}", max_cost_per_request_usd=0.0005)
+        with self.assertRaises(lc.BudgetExceededError):
+            c.complete("hi", variables={"texto": "x" * 3000}, max_tokens=1)
+        self.assertEqual((a.calls, b.calls), (0, 0))
 
 
 class ClientSystemPromptTests(unittest.TestCase):

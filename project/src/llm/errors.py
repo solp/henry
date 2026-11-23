@@ -57,6 +57,10 @@ class ProviderUnavailableError(LLMError):
     retryable = True
 
 
+class PromptVariablesError(LLMError):
+    """Las variables de la llamada no coinciden con las del template del prompt."""
+
+
 class CircuitOpenError(LLMError):
     """El circuito del proveedor está abierto por 5xx, timeouts o red: no se lo llama.
     `retry_after_s` indica cuándo se prueba de nuevo; None si se agotaron las aperturas."""

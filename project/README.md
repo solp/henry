@@ -16,8 +16,6 @@ El código que lo usa no sabe qué proveedor responde: el conector se encarga de
 project/
 ├── README.md
 ├── requirements.txt
-├── prompts/                       prompts de sistema (se elige con LLM_SYSTEM_PROMPT_FILE)
-│   └── default.md
 ├── src/
 │   ├── main.py                    CLI: lee el .env y arma el cliente
 │   ├── config/
@@ -30,7 +28,9 @@ project/
 │       ├── client.py              LLMClient (reintentos, fallback, costo, métricas) y LLMResponse
 │       ├── circuit_breaker.py     CircuitBreaker por proveedor (5xx, timeouts y red)
 │       ├── openai_provider.py     OpenAIProvider
-│       └── anthropic_provider.py  AnthropicProvider
+│       ├── anthropic_provider.py  AnthropicProvider
+│       ├── prompt_template.py     PromptTemplate: valida el template y arma el system final
+│       └── prompts/               templates de sistema versionados (LLM_SYSTEM_PROMPT_FILE)
 └── tests/
     └── test_llm_conector.py
 ```
@@ -53,6 +53,8 @@ python3 project/src/main.py "¿Qué es un embedding?"
 python3 project/src/main.py "Resumí esto en 3 líneas: ..." --max-tokens 300
 python3 project/src/main.py "hola" --provider openai          # forzar un proveedor (sin fallback)
 python3 project/src/main.py "Contame un cuento" --stream      # mostrar el texto a medida que llega
+python3 project/src/main.py "Me cobraron dos veces" --var empresa=TicketFlow \
+  --var categorias=billing,technical --var prioridad=alta     # variables del template de sistema
 python3 project/src/main.py "hola" --env otra/ruta/.env       # usar otro archivo de configuración
 ```
 
@@ -109,16 +111,42 @@ client = LLMClient.from_settings({
 
 ### Prompt de sistema
 
-Los prompts son archivos de texto en `project/prompts/`, y el que se usa se elige por configuración:
+El system es un **template versionado** en `src/llm/prompts/`. La versión se elige por configuración, y sus variables se reciben en cada llamada:
+
+```python
+# src/llm/prompts/system_v3.py
+TEMPLATE = """Eres un agente de soporte de {empresa}.
+Categorias validas: {categorias},
+Prioridad del cliente: {prioridad}
+"""
+```
 
 ```bash
-LLM_SYSTEM_PROMPT_FILE=soporte.md   # lee project/prompts/soporte.md
+LLM_SYSTEM_PROMPT_FILE=system_v3.py   # lee src/llm/prompts/system_v3.py
 ```
+
+```python
+resp = client.complete(
+    "Me cobraron dos veces este mes",     # mensaje del usuario (el ticket)
+    variables={
+        "empresa": "TicketFlow",
+        "categorias": ["billing", "technical", "account", "other"],
+        "prioridad": "alta",
+    },
+)
+```
+
+- El contenido del usuario va en el mensaje, no en el template, para que no tenga la autoridad del system.
+- Los archivos `.py` deben definir `TEMPLATE` como texto fijo, y **no se ejecutan**. También se aceptan `.txt` y `.md`.
+- Las variables se escriben `{nombre}`. Para una llave literal se usa `{{` y `}}`.
+- **Todas las variables son obligatorias y no se aceptan extras:** si no coinciden, se lanza `PromptVariablesError` antes de llamar a un proveedor.
+- Las listas se escriben separadas por coma.
+- Un template mal formado rompe al crear el cliente.
 
 - Si la variable no está definida, se usa `default.md`.
 - Se permiten subcarpetas, como `ventas/base.md`, pero no archivos fuera de `prompts/`.
-- El cliente carga el prompt **una vez, al crearse con `from_settings`**, y lo envía en todas las llamadas, reintentos y fallbacks.
-- **Es la única fuente del system:** `complete()` y `stream()` no aceptan otro, y la CLI no tiene `--system`.
+- El cliente carga el template **una vez, al crearse con `from_settings`**, y arma el system final en cada llamada. Ese mismo texto se usa en reintentos y fallbacks.
+- **Es la única fuente del system:** `complete()` y `stream()` solo reciben `variables`, y la CLI no tiene `--system`.
 
 `REQUIRES_SYSTEM_PROMPT` define qué pasa si no hay prompt:
 
@@ -131,12 +159,12 @@ LLM_SYSTEM_PROMPT_FILE=soporte.md   # lee project/prompts/soporte.md
 
 El error al iniciar es un `ConfigError`: la CLI termina con código 2 sin llamar a ningún proveedor.
 
-Desde Python no hay que pasar nada:
+Para ver qué template está en uso:
 
 ```python
-client = LLMClient.from_settings(settings)   # acá carga el prompt, o rompe si es obligatorio y falta
-print(client.system_prompt)                  # el prompt en uso; None si no hay
-resp = client.complete("¿Qué es un embedding?")
+client = LLMClient.from_settings(settings)   # acá carga el template, o rompe si es obligatorio y falta
+print(client.system_prompt)                  # template sin completar; None si no hay
+print(client.system_prompt_variables)        # variables que hay que pasar en cada llamada
 ```
 
 ### Mensaje completo o de a fragmentos
@@ -204,6 +232,7 @@ Todos heredan de `LLMError` (en `llm/errors.py`); el código que usa el conector
 | `RetryAfterTooLongError` | Todos en espera y el primero en liberarse supera `LLM_BACKOFF_MAX_S`; `.retry_after_s` indica cuánto falta. Hereda de `RateLimitError` | No |
 | `LLMTimeoutError` | timeout / 408 | Sí, hasta agotar reintentos o abrir el circuito |
 | `ProviderUnavailableError` | 5xx, 529, error de red | Sí, hasta agotar reintentos o abrir el circuito |
+| `PromptVariablesError` | Las `variables` de la llamada no coinciden con las del template | No, falla antes de llamar |
 | `CircuitOpenError` | El circuito del proveedor está abierto por 5xx, timeouts o red. Se lanza si todos están abiertos; `.retry_after_s` indica la próxima prueba (`None` si se agotaron) | No |
 | `AuthError` | 401/402/403, falta API key | No → siguiente proveedor |
 | `BadRequestError` | 400/404/413/422 (ej. modelo inexistente) | No → siguiente proveedor |
@@ -321,7 +350,7 @@ Las variables de un proveedor llevan como prefijo **su nombre en mayúsculas**.
 | `LLM_PRIMARY_PROVIDER` | Proveedor que se intenta primero (obligatorio, con default) | `anthropic` |
 | `LLM_SECONDARY_PROVIDER` | Respaldo del primario, debe ser distinto (obligatorio, con default) | `openai` |
 | `LLM_OPTIONAL_PROVIDER` | Tercer proveedor, se usa si fallan los otros dos | sin definir |
-| `LLM_SYSTEM_PROMPT_FILE` | Archivo de `project/prompts/` con el prompt de sistema | `default.md` |
+| `LLM_SYSTEM_PROMPT_FILE` | Versión del template de sistema, dentro de `src/llm/prompts/` | `default.md` |
 | `REQUIRES_SYSTEM_PROMPT` | Si es `true`, la aplicación no arranca sin un prompt con texto | `false` |
 | `<P>_API_KEY` | API key | — |
 | `GROQ_API_KEY` | API key de Groq. Tiene prioridad sobre `<P>_API_KEY` en proveedores de tipo `openai`, y solo se envía a Groq | — |
