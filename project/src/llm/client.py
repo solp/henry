@@ -1,0 +1,598 @@
+"""Conector multi-proveedor para LLMs (OpenAI, Anthropic, ...).
+
+Capas:
+    LLMProvider  -> interfaz común. Cada proveedor traduce SU SDK a un formato
+                    neutro (RawCompletion) y SUS errores a la jerarquía LLMError.
+    LLMClient    -> lógica transversal, independiente del proveedor:
+                    reintentos con backoff, fallback entre proveedores,
+                    control de costo (por request y presupuesto total),
+                    medición de latencia y registro de métricas.
+
+Distribución del paquete `llm`:
+    errors.py              -> jerarquía LLMError + map_sdk_error
+    provider.py            -> LLMProvider, RawCompletion, Usage, Price, registro y precios por defecto
+    client.py              -> LLMResponse, CallRecord y LLMClient
+    openai_provider.py     -> OpenAIProvider
+    anthropic_provider.py  -> AnthropicProvider
+El paquete no lee variables de entorno: recibe la configuración como un dict. De
+dónde sale (un .env, os.environ, un test) lo decide quien lo usa (ver ../main.py).
+`from_settings` carga el prompt de sistema de prompts/ con ../config/config.py, y
+el cliente lo usa en todas las llamadas: no se puede pasar otro por llamada.
+
+Uso rápido (con src/ en el path):
+    from llm.client import LLMClient
+    client = LLMClient.from_settings({
+        "LLM_PRIMARY_PROVIDER": "anthropic", "ANTHROPIC_API_KEY": "...",
+        "LLM_SECONDARY_PROVIDER": "openai", "GROQ_API_KEY": "...",
+    })
+    resp = client.complete("¿Qué es un embedding?", max_tokens=300)
+    print(resp.text, resp.provider, resp.cost_usd, resp.latency_ms)
+
+    stream = client.stream("¿Qué es un embedding?", max_tokens=300)
+    for texto in stream:
+        print(texto, end="", flush=True)
+    print(stream.response.cost_usd)
+    print(client.summary())
+"""
+
+from __future__ import annotations
+
+import logging
+import random
+import statistics
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Generator, Iterator, Mapping
+
+from config.config import load_system_prompt
+
+from .circuit_breaker import (  # noqa: F401  (re-exportados)
+    CIRCUIT_CLOSED,
+    CIRCUIT_HALF_OPEN,
+    CIRCUIT_OPEN,
+    CircuitBreaker,
+)
+from .errors import (  # noqa: F401  (re-exportados para quien importe este módulo)
+    AllProvidersFailedError,
+    AuthError,
+    BadRequestError,
+    BudgetExceededError,
+    CircuitOpenError,
+    ConfigError,
+    LLMError,
+    LLMTimeoutError,
+    ProviderUnavailableError,
+    RateLimitError,
+    RefusalError,
+    RetryAfterTooLongError,
+    http_errors,
+    map_sdk_error,
+)
+from .provider import (  # noqa: F401  (re-exportados)
+    DEFAULT_MODELS,
+    DEFAULT_PRICING,
+    GROQ_BASE_URL,
+    PROVIDER_ANTHROPIC,
+    PROVIDER_OPENAI,
+    LLMProvider,
+    Price,
+    RawCompletion,
+    StreamChunk,
+    Usage,
+    provider_types,
+)
+
+log = logging.getLogger("llm")
+
+
+# ---------------------------------------------------------------------------
+# Tipos de datos
+# ---------------------------------------------------------------------------
+@dataclass
+class LLMResponse:
+    """Respuesta final del cliente: lo que devolvió el proveedor + lo que midió el cliente."""
+    text: str
+    provider: str             # nombre del proveedor que respondió (tras fallback)
+    model: str                # modelo que respondió
+    usage: Usage              # tokens: input, output, caché, razonamiento, total
+    cost_usd: float
+    latency_ms: float
+    attempts: int             # intentos en ese proveedor (1 = sin reintentos)
+    stop_reason: str | None = None
+    id: str | None = None     # id de la respuesta en el proveedor
+    raw: Any = field(default=None, repr=False, compare=False)  # respuesta original del SDK
+
+    def to_dict(self) -> dict:
+        """Todo menos `raw`, listo para loguear o serializar a JSON."""
+        return {"text": self.text, "provider": self.provider, "model": self.model,
+                "usage": self.usage.to_dict(), "cost_usd": self.cost_usd,
+                "latency_ms": round(self.latency_ms, 1), "attempts": self.attempts,
+                "stop_reason": self.stop_reason, "id": self.id}
+
+
+@dataclass
+class CallRecord:
+    provider: str
+    model: str
+    ok: bool
+    latency_ms: float
+    attempt: int
+    usage: Usage = field(default_factory=Usage)
+    cost_usd: float = 0.0
+    error: str | None = None
+    ts: float = field(default_factory=time.time)
+
+
+class LLMStream:
+    """Respuesta que llega de a fragmentos: se recorre con `for`.
+
+    `text` tiene lo recibido hasta el momento y `response` queda disponible al
+    terminar. La llamada se hace recién al empezar a recorrerlo; salir del `for`
+    antes de tiempo (o llamar a `close()`) corta la conexión.
+    """
+
+    def __init__(self, chunks: Generator[str, None, LLMResponse]):
+        self._chunks = chunks
+        self._parts: list[str] = []
+        self.response: LLMResponse | None = None
+
+    @property
+    def text(self) -> str:
+        return "".join(self._parts)
+
+    def __iter__(self) -> Iterator[str]:
+        if self.response is not None:
+            return
+        try:
+            while True:
+                try:
+                    fragment = next(self._chunks)
+                except StopIteration as done:
+                    self.response = done.value
+                    return
+                self._parts.append(fragment)
+                yield fragment
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        self._chunks.close()
+
+
+# ---------------------------------------------------------------------------
+# Cliente
+# ---------------------------------------------------------------------------
+class LLMClient:
+    # Estimación conservadora de tokens de entrada antes de llamar
+    # (~3 caracteres por token; el español rinde menos que el inglés).
+    CHARS_PER_TOKEN = 3
+
+    def __init__(
+        self,
+        primary: LLMProvider,
+        secondary: LLMProvider,
+        pricing: dict[str, Price],
+        *,
+        optional: LLMProvider | None = None,
+        system_prompt: str | None = None,
+        max_retries: int = 2,
+        backoff_base_s: float = 0.5,
+        backoff_max_s: float = 8.0,
+        max_cost_per_request_usd: float | None = None,
+        budget_usd: float | None = None,
+        slow_call_ms: float | None = None,
+        circuit_failure_threshold: int = 3,
+        circuit_open_s: float = 30.0,
+        circuit_half_open_successes: int = 2,
+        circuit_max_opens: int = 5,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.perf_counter,
+    ):
+        if primary is None or secondary is None:
+            raise ConfigError("se necesitan un proveedor primario y uno secundario")
+        # Orden de fallback: primario -> secundario -> opcional (si existe).
+        providers = [primary, secondary] + ([optional] if optional is not None else [])
+        
+        names = [p.name for p in providers]
+        if len(set(names)) != len(names):
+            raise ConfigError(f"los proveedores deben ser distintos: {names}")
+        missing = [p.model for p in providers if p.model not in pricing]
+        if missing:
+            # Sin precio no hay control de costo: mejor fallar al arrancar.
+            raise ConfigError(f"faltan precios para los modelos: {missing}")
+        
+        self.primary = primary
+        self.secondary = secondary
+        self.optional = optional
+        self.providers = providers
+        self.pricing = pricing
+        self.max_retries = max_retries
+        self.backoff_base_s = backoff_base_s
+        self.backoff_max_s = backoff_max_s
+        self.max_cost_per_request_usd = max_cost_per_request_usd
+        self.budget_usd = budget_usd
+        self.slow_call_ms = slow_call_ms
+        self._system_prompt = system_prompt
+        self._sleep = sleep
+        self._clock = clock
+        self.spent_usd = 0.0
+        self.records: list[CallRecord] = []
+        # Rate limit por proveedor: hasta cuándo espera y cuántos 429 seguidos lleva.
+        self._cooldown_until: dict[str, float] = {}
+        self._rate_limit_strikes: dict[str, int] = {}
+        # Un circuit breaker por proveedor, para 5xx, timeouts y errores de red.
+        # TODO(redis): guardar en Redis el estado de los circuitos y las esperas por 429,
+        # para compartirlo entre procesos y conservarlo al reiniciar la aplicación.
+        self._circuits = {p.name: CircuitBreaker(circuit_failure_threshold, circuit_open_s,
+                                                 circuit_half_open_successes, circuit_max_opens)
+                          for p in providers}
+
+    # -- construcción desde configuración ------------------------------------
+    @classmethod
+    def from_settings(cls, env: Mapping[str, str], **overrides) -> "LLMClient":
+        """Arma el cliente a partir de un dict CLAVE -> valor (ver .env.example).
+
+        `overrides` permite pasar argumentos extra al constructor (p. ej. `sleep` en tests).
+        El prompt de sistema siempre sale de prompts/: `overrides` no puede reemplazarlo.
+        """
+        system_prompt = load_system_prompt(env)  # si es obligatorio y falta, rompe al iniciar
+
+        def get(key: str, default=None, cast: Callable = str):
+            val = env.get(key, "").strip()
+            if not val:
+                return default
+            try:
+                return cast(val)
+            except ValueError as e:
+                raise ConfigError(f"valor inválido para {key}={val!r}") from e
+
+        def as_bool(v: str) -> bool:
+            return v.lower() in ("1", "true", "yes", "si", "sí", "on")
+
+        types = provider_types()
+        pricing = dict(DEFAULT_PRICING)
+
+        def build_provider(name: str) -> LLMProvider:
+            name = name.strip().lower()
+            P = name.upper()
+            ptype = get(f"{P}_TYPE", name)
+            if ptype not in types:
+                raise ConfigError(f"tipo de proveedor desconocido: {ptype} (definí {P}_TYPE)")
+            
+            model = get(f"{P}_MODEL", DEFAULT_MODELS.get(ptype))
+            if not model:
+                raise ConfigError(f"falta {P}_MODEL")
+            
+            price_in, price_out = get(f"{P}_PRICE_INPUT", cast=float), get(f"{P}_PRICE_OUTPUT", cast=float)
+            if price_in is not None and price_out is not None:
+                pricing[model] = Price(price_in, price_out)
+
+            options = {}
+            api_key = get(f"{P}_API_KEY")
+            if ptype == PROVIDER_ANTHROPIC:
+                options["server_fallbacks"] = get(f"{P}_SERVER_FALLBACKS", True, as_bool)
+                if effort := get(f"{P}_EFFORT"):
+                    options["effort"] = effort
+            elif ptype == PROVIDER_OPENAI:
+                base_url = get(f"{P}_BASE_URL", GROQ_BASE_URL).rstrip("/")
+                options["base_url"] = base_url
+                # GROQ_API_KEY solo se envía a Groq, nunca a otra URL.
+                if base_url == GROQ_BASE_URL:
+                    api_key = get("GROQ_API_KEY") or api_key
+
+            return types[ptype](
+                name=name, model=model, api_key=api_key,
+                timeout_s=get(f"{P}_TIMEOUT_S", 60.0, float), **options)
+
+        primary = build_provider(get("LLM_PRIMARY_PROVIDER", PROVIDER_ANTHROPIC))
+        secondary = build_provider(get("LLM_SECONDARY_PROVIDER", PROVIDER_OPENAI))
+        optional_name = get("LLM_OPTIONAL_PROVIDER")
+        optional = build_provider(optional_name) if optional_name else None
+
+        client_kwargs = dict(
+            optional=optional,
+            max_retries=get("LLM_MAX_RETRIES", 2, int),
+            backoff_base_s=get("LLM_BACKOFF_BASE_S", 0.5, float),
+            backoff_max_s=get("LLM_BACKOFF_MAX_S", 8.0, float),
+            max_cost_per_request_usd=get("LLM_MAX_COST_PER_REQUEST_USD", None, float),
+            budget_usd=get("LLM_BUDGET_USD", None, float),
+            slow_call_ms=get("LLM_SLOW_CALL_MS", None, float),
+            circuit_failure_threshold=get("LLM_CB_FAILURE_THRESHOLD", 3, int),
+            circuit_open_s=get("LLM_CB_OPEN_S", 30.0, float),
+            circuit_half_open_successes=get("LLM_CB_HALF_OPEN_SUCCESSES", 2, int),
+            circuit_max_opens=get("LLM_CB_MAX_OPENS", 5, int),
+        )
+        client_kwargs.update(overrides)
+        client_kwargs["system_prompt"] = system_prompt
+        return cls(primary, secondary, pricing, **client_kwargs)
+
+    # -- API pública ----------------------------------------------------------
+    @property
+    def system_prompt(self) -> str | None:
+        """Prompt de sistema que se envía en todas las llamadas (solo lectura)."""
+        return self._system_prompt
+
+    #TODO: idempotencia por id y el cliente deberia validar su payload
+    def complete(self, prompt: str, *, max_tokens: int = 1024,
+                 temperature: float | None = None, provider: str | None = None) -> LLMResponse:
+        """Pide el mensaje completo. Recorre los proveedores en orden: reintenta los
+        errores transitorios y, si un proveedor no responde, pasa al siguiente."""
+        system = self._system_prompt
+        errors: list[LLMError] = []
+        for p in self._providers_to_try(self._candidates(provider), errors):
+            price = self.pricing[p.model]
+            if not self._within_budget(p, price, prompt, system, max_tokens, errors):
+                continue
+
+            resp = self._call_with_retries(p, price, prompt, system, max_tokens, temperature, errors)
+            if resp is not None:
+                return resp
+        raise self._final_error(errors)
+
+    def stream(self, prompt: str, *, max_tokens: int = 1024,
+               temperature: float | None = None, provider: str | None = None) -> LLMStream:
+        """Pide la respuesta de a fragmentos.
+
+        Reintenta y pasa al siguiente proveedor solo ANTES del primer fragmento.
+        Después lanza el error, y lo recibido queda en `stream.text`, para no
+        mezclar dos respuestas distintas.
+        """
+        candidates = self._candidates(provider)
+        return LLMStream(self._stream(candidates, prompt, self._system_prompt, max_tokens, temperature))
+
+    def reset_circuit(self, provider: str) -> None:
+        """Cierra el circuito a mano, por ejemplo cuando se agotaron las aperturas."""
+        self._candidates(provider)  # valida el nombre
+        self._circuits[provider].reset()
+
+    def summary(self) -> dict:
+        """Métricas agregadas por proveedor: llamadas, errores, latencias, costo."""
+        out: dict = {"spent_usd": round(self.spent_usd, 6), "budget_usd": self.budget_usd, "providers": {}}
+        for name in {r.provider for r in self.records}:
+            recs = [r for r in self.records if r.provider == name]
+            ok = [r for r in recs if r.ok]
+            lat = sorted(r.latency_ms for r in ok)
+            out["providers"][name] = {
+                "calls": len(recs),
+                "ok": len(ok),
+                "errors": len(recs) - len(ok),
+                "latency_ms_avg": round(statistics.fmean(lat), 1) if lat else None,
+                "latency_ms_p95": round(lat[min(len(lat) - 1, int(0.95 * len(lat)))], 1) if lat else None,
+                "usage": sum((r.usage for r in ok), Usage()).to_dict(),
+                "cost_usd": round(sum(r.cost_usd for r in recs), 6),  # incluye streams cortados
+                "circuit": self._circuits[name].state,
+            }
+        return out
+
+    # -- internos -------------------------------------------------------------
+    def _candidates(self, provider: str | None) -> list[LLMProvider]:
+        if not provider:
+            return self.providers
+        candidates = [p for p in self.providers if p.name == provider]
+        if not candidates:
+            raise ConfigError(f"proveedor desconocido: {provider}")
+        return candidates
+
+    def _providers_to_try(self, candidates, errors: list[LLMError]) -> Iterator[LLMProvider]:
+        """Entrega los proveedores en orden. Los que dan 429 quedan en espera y,
+        si no queda ninguno disponible, espera al primero que se libere y hace
+        otra ronda (hasta `max_retries` esperas)."""
+        remaining = list(candidates)
+        waits = 0
+        while True:
+            limited = []
+            for p in remaining:
+                if not self._circuits[p.name].allow(self._clock()):
+                    errors.append(self._circuit_open_error(p))
+                    continue
+                if self._cooldown_until.get(p.name, 0) > self._clock():
+                    limited.append(p)
+                    continue
+                self._cooldown_until.pop(p.name, None)
+                yield p
+                if p.name in self._cooldown_until:  # devolvió 429
+                    limited.append(p)
+            if not limited:
+                return
+            if waits >= self.max_retries:
+                failed = {e.provider for e in errors}
+                errors.extend(RateLimitError("en espera por un 429 anterior", provider=p.name)
+                              for p in limited if p.name not in failed)
+                return
+            self._wait_for_release(limited)
+            remaining = limited
+            waits += 1
+
+    def _circuit_open_error(self, p: LLMProvider) -> CircuitOpenError:
+        retry_after = self._circuits[p.name].circuit_retry_after(self._clock())
+        detail = ("se agotaron las aperturas; usar reset_circuit()" if retry_after is None
+                  else f"próxima prueba en {retry_after:.1f}s")
+        return CircuitOpenError(f"circuito abierto: {detail}", provider=p.name, retry_after_s=retry_after)
+
+    def _record_availability_failure(self, p: LLMProvider, e: LLMError) -> None:
+        """Cuentan para el circuito: 5xx, timeouts y errores de red."""
+        if isinstance(e, (ProviderUnavailableError, LLMTimeoutError)):
+            self._circuits[p.name].record_failure(self._clock())
+
+    def _wait_for_release(self, limited: list[LLMProvider]) -> None:
+        first = min(limited, key=lambda p: self._cooldown_until[p.name])
+        until = self._cooldown_until[first.name]
+        wait = max(until - self._clock(), 0.0)
+        if wait > self.backoff_max_s:
+            raise RetryAfterTooLongError(
+                f"hay que esperar {wait:.1f}s y el máximo configurado es {self.backoff_max_s:.1f}s",
+                provider=first.name, status_code=429, retry_after_s=wait)
+        log.info("todos los proveedores con rate limit: espero %.2fs por %s", wait, first.name)
+        self._sleep(wait)
+        for p in limited:
+            if self._cooldown_until[p.name] <= until:
+                del self._cooldown_until[p.name]
+
+    def _start_cooldown(self, p: LLMProvider, e: RateLimitError) -> None:
+        """Con Retry-After espera ese tiempo; sin él, backoff exponencial con jitter."""
+        strikes = self._rate_limit_strikes.get(p.name, 0) + 1
+        self._rate_limit_strikes[p.name] = strikes
+        wait = self._jittered_delay(strikes) if e.retry_after_s is None else max(e.retry_after_s, 0.0)
+        self._cooldown_until[p.name] = self._clock() + wait
+
+    def _within_budget(self, p, price, prompt, system, max_tokens, errors: list[LLMError]) -> bool:
+        try:
+            self._check_budget(p, price, prompt, system, max_tokens)
+        except BudgetExceededError as e:
+            log.warning("%s", e)
+            errors.append(e)
+            return False  # quizá el siguiente proveedor es más barato
+        return True
+
+    @staticmethod
+    def _final_error(errors: list[LLMError]) -> LLMError:
+        if errors and all(isinstance(e, BudgetExceededError) for e in errors):
+            return errors[0]
+        if errors and all(isinstance(e, CircuitOpenError) for e in errors):
+            # El que antes vuelve a estar disponible; None (agotado) va al final.
+            return min(errors, key=lambda e: float("inf") if e.retry_after_s is None else e.retry_after_s)
+        return AllProvidersFailedError(errors)
+
+    def _estimate_input(self, prompt: str, system: str | None) -> int:
+        return (len(prompt) + len(system or "")) // self.CHARS_PER_TOKEN + 1
+
+    def _check_budget(self, p: LLMProvider, price: Price, prompt: str,
+                      system: str | None, max_tokens: int) -> None:
+        # Peor caso: el modelo usa todos los max_tokens de salida.
+        est_in = self._estimate_input(prompt, system)
+        worst = price.cost(Usage(input_tokens=est_in, output_tokens=max_tokens))
+
+        if self.max_cost_per_request_usd is not None and worst > self.max_cost_per_request_usd:
+            raise BudgetExceededError(
+                f"costo estimado ${worst:.4f} > máximo por request ${self.max_cost_per_request_usd:.4f}",
+                provider=p.name)
+        if self.budget_usd is not None and self.spent_usd + worst > self.budget_usd:
+            raise BudgetExceededError(
+                f"gastado ${self.spent_usd:.4f} + estimado ${worst:.4f} > presupuesto ${self.budget_usd:.4f}",
+                provider=p.name)
+
+    def _call_with_retries(self, p, price, prompt, system, max_tokens, temperature,
+                           errors: list[LLMError]) -> LLMResponse | None:
+        for attempt in range(1, self.max_retries + 2):
+            t0 = self._clock()
+            try:
+                raw = p.complete(prompt, system=system, max_tokens=max_tokens, temperature=temperature)
+            except LLMError as e:
+                if self._should_retry(p, e, attempt, t0, errors):
+                    continue
+                return None
+            return self._on_success(p, raw, attempt, t0)
+        return None  # inalcanzable
+
+    def _stream(self, candidates, prompt, system, max_tokens,
+                temperature) -> Generator[str, None, LLMResponse]:
+        errors: list[LLMError] = []
+        for p in self._providers_to_try(candidates, errors):
+            price = self.pricing[p.model]
+            if not self._within_budget(p, price, prompt, system, max_tokens, errors):
+                continue
+
+            for attempt in range(1, self.max_retries + 2):
+                t0 = self._clock()
+                sent: list[str] = []
+                completion = None
+                chunks = p.stream(prompt, system=system, max_tokens=max_tokens, temperature=temperature)
+                try:
+                    for chunk in chunks:
+                        if chunk.completion is not None:
+                            completion = chunk.completion
+                        if chunk.text:
+                            sent.append(chunk.text)
+                            yield chunk.text
+                    if completion is None:
+                        raise ProviderUnavailableError("el stream terminó sin respuesta final",
+                                                       provider=p.name)
+                except LLMError as e:
+                    if sent:  # el consumidor ya recibió texto: no se puede cambiar de respuesta
+                        e.provider = e.provider or p.name
+                        self._record_availability_failure(p, e)
+                        self._record_partial(p, price, prompt, system, sent, attempt, t0, str(e))
+                        raise
+                    if self._should_retry(p, e, attempt, t0, errors):
+                        continue
+                    break
+                except GeneratorExit:  # el consumidor cortó el stream
+                    self._record_partial(p, price, prompt, system, sent, attempt, t0,
+                                         "stream cancelado por el consumidor")
+                    raise
+                finally:
+                    chunks.close()
+                return self._on_success(p, completion, attempt, t0)
+        raise self._final_error(errors)
+
+    def _should_retry(self, p, e: LLMError, attempt: int, t0: float, errors: list[LLMError]) -> bool:
+        """Registra el error. True: reintentar; False: pasar al siguiente proveedor."""
+        e.provider = e.provider or p.name
+        latency = (self._clock() - t0) * 1000 #milisegundos
+
+        self.records.append(CallRecord(p.name, p.model, False, latency, attempt, error=str(e)))
+        if isinstance(e, RateLimitError):  # no se reintenta acá: primero se prueba otro proveedor
+            self._start_cooldown(p, e)
+            log.warning("%s -> queda en espera, paso al siguiente proveedor", e)
+            errors.append(e)
+            return False
+        self._record_availability_failure(p, e)
+        if self._circuits[p.name].state != CIRCUIT_CLOSED:  # abierto o prueba fallida: no insistir
+            log.warning("%s -> circuito %s, paso al siguiente proveedor", e, self._circuits[p.name].state)
+            errors.append(e)
+            return False
+        if e.retryable and attempt <= self.max_retries:
+            delay = self._backoff(attempt, e)
+            log.info("%s -> reintento %d en %.2fs", e, attempt, delay)
+            self._sleep(delay)
+            return True
+        log.warning("%s -> paso al siguiente proveedor", e)
+        errors.append(e)
+        return False
+
+    def _on_success(self, p, raw: RawCompletion, attempt: int, t0: float) -> LLMResponse:
+        self._cooldown_until.pop(p.name, None)
+        self._rate_limit_strikes.pop(p.name, None)
+        self._circuits[p.name].record_success()
+        latency = (self._clock() - t0) * 1000
+        model = raw.model if raw.model in self.pricing else p.model
+        cost = self._cost(p, raw, model)
+        self.spent_usd += cost
+        self.records.append(CallRecord(p.name, model, True, latency, attempt, raw.usage, cost))
+        if self.slow_call_ms and latency > self.slow_call_ms:
+            log.warning("[%s] llamada lenta: %.0f ms (umbral %.0f ms)", p.name, latency, self.slow_call_ms)
+        log.info("[%s/%s] ok %.0f ms, %d in + %d out tokens, $%.6f", p.name, model, latency,
+                 raw.usage.input_tokens, raw.usage.output_tokens, cost)
+        return LLMResponse(raw.text, p.name, model, raw.usage, cost, latency, attempt,
+                           raw.stop_reason, raw.id, raw.raw)
+
+    def _cost(self, p, raw: RawCompletion, model: str) -> float:
+        if raw.billed is None:
+            return self.pricing[model].cost(raw.usage)
+        # Varios intentos: cada uno al precio de su modelo.
+        return sum(self.pricing[m if m in self.pricing else p.model].cost(u) for m, u in raw.billed)
+
+    def _record_partial(self, p, price, prompt, system, sent: list[str], attempt: int,
+                        t0: float, error: str) -> None:
+        """Un stream cortado no informa tokens, pero se factura: se suma una estimación."""
+        latency = (self._clock() - t0) * 1000
+        output = len("".join(sent)) // self.CHARS_PER_TOKEN + 1
+        usage = Usage(input_tokens=self._estimate_input(prompt, system), output_tokens=output)
+        cost = price.cost(usage)
+        self.spent_usd += cost
+        self.records.append(CallRecord(p.name, p.model, False, latency, attempt, usage, cost, error))
+        log.warning("[%s] %s (costo estimado $%.6f)", p.name, error, cost)
+
+    def _backoff(self, attempt: int, err: LLMError) -> float:
+        # Errores transitorios que no son 429: si el server manda Retry-After, se respeta (con tope).
+        delay = self._jittered_delay(attempt)
+        if err.retry_after_s:
+            delay = max(delay, err.retry_after_s)
+        return min(delay, self.backoff_max_s)
+
+    def _jittered_delay(self, attempt: int) -> float:
+        """Backoff exponencial con jitter, sin superar `backoff_max_s`."""
+        avoidOverflow = 32 #nro random, en caso que attempt sea muy alto evitar overflow, el -1 es para iniciar en backoff_base_s
+        delay = min(self.backoff_base_s * 2 ** (min(attempt, avoidOverflow) - 1), self.backoff_max_s)
+        return random.uniform(delay / 2, delay) #misma probabilidad, se obtiene random entre delay/2 y delay
+
