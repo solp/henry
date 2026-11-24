@@ -167,6 +167,25 @@ print(client.system_prompt)                  # template sin completar; None si n
 print(client.system_prompt_variables)        # variables que hay que pasar en cada llamada
 ```
 
+### Respuesta JSON
+
+`complete()` siempre espera JSON. `resp.text` tiene el texto original y `resp.data` el JSON ya parseado con `json.loads`:
+
+```python
+resp = client.complete("Me cobraron dos veces", variables={...})
+print(resp.data["category"])
+```
+
+| Proveedor | Cómo se pide el JSON |
+|---|---|
+| OpenAI / Groq | `response_format={"type": "json_object"}` |
+| Anthropic | Por el prompt de sistema: su API no tiene un modo JSON libre, solo con un esquema de campos fijo |
+
+- **El prompt tiene que pedir JSON.** OpenAI rechaza `json_object` si los mensajes no mencionan "JSON", y Anthropic solo responde JSON si el prompt se lo pide. `system_v3.py` ya lo hace, `default.md` no.
+- **Si la respuesta no es JSON válido,** se lanza `InvalidJSONResponseError` y se pasa al siguiente proveedor. Esa llamada se cobra igual y no cuenta como falla para el circuit breaker, porque el proveedor respondió.
+- Se acepta el JSON envuelto en un bloque ` ```json ... ``` `, que algunos modelos agregan.
+- `stream()` no pide ni valida JSON: entrega texto libre y `response.data` queda en `None`.
+
 ### Mensaje completo o de a fragmentos
 
 El cliente y cada proveedor exponen dos métodos, y quien llama elige cuál usar:
@@ -232,6 +251,7 @@ Todos heredan de `LLMError` (en `llm/errors.py`); el código que usa el conector
 | `RetryAfterTooLongError` | Todos en espera y el primero en liberarse supera `LLM_BACKOFF_MAX_S`; `.retry_after_s` indica cuánto falta. Hereda de `RateLimitError` | No |
 | `LLMTimeoutError` | timeout / 408 | Sí, hasta agotar reintentos o abrir el circuito |
 | `ProviderUnavailableError` | 5xx, 529, error de red | Sí, hasta agotar reintentos o abrir el circuito |
+| `InvalidJSONResponseError` | La respuesta de `complete()` no es JSON válido; `.text` tiene la respuesta | No → siguiente proveedor |
 | `PromptVariablesError` | Las `variables` de la llamada no coinciden con las del template | No, falla antes de llamar |
 | `CircuitOpenError` | El circuito del proveedor está abierto por 5xx, timeouts o red. Se lanza si todos están abiertos; `.retry_after_s` indica la próxima prueba (`None` si se agotaron) | No |
 | `AuthError` | 401/402/403, falta API key | No → siguiente proveedor |
@@ -611,3 +631,92 @@ python3 -m unittest discover -s project/tests -v
 
 No llaman a ninguna API: usan proveedores falsos para probar reintentos, fallback, presupuesto,
 traducción de errores y configuración.
+
+### Pruebas de resiliencia (429, 5xx, circuit breaker)
+
+`tests/fake_llm_server.py` es un servidor local que imita las APIs de OpenAI y Anthropic. Los SDKs reales
+se conectan a él, así que se prueba el camino completo sin API keys ni costo. A cada proveedor se le da un
+**guion**: la respuesta de cada request, en orden. Al terminar el guion, responde `ok`.
+
+| Paso | Simula |
+|---|---|
+| `ok` | Respuesta exitosa, normal o en streaming |
+| `429` | Rate limit sin `Retry-After` |
+| `429:5` | Rate limit con `Retry-After: 5` |
+| `500`, `503`, `529`... | Error del servidor con ese código |
+| `timeout` | No responde a tiempo |
+| `cut` | Corta la conexión: sin respuesta, o a mitad del stream |
+| `badjson` | Responde bien, pero con texto que no es JSON |
+
+Requieren los SDKs instalados. Sin ellos, se saltean (`skipped`).
+
+#### Opción 1: automáticas
+
+```bash
+cd project
+python3 -m unittest tests.test_resilience_e2e -v
+```
+
+Son 24 escenarios y tardan unos 4 segundos:
+
+| Escenario | Qué se comprueba |
+|---|---|
+| 429 en el primario | Cambia al secundario sin esperar |
+| 429 en ambos | Espera el `Retry-After` más corto y vuelve a intentar |
+| 429 sin `Retry-After` | Espera con backoff y jitter |
+| 429 con espera mayor al máximo | Lanza `RetryAfterTooLongError` sin esperar |
+| Proveedor en espera por 429 | No se lo vuelve a llamar en la próxima llamada |
+| Un 503 aislado | Reintenta en el mismo proveedor |
+| 5xx seguidos | Abre el circuito y pasa al secundario; después no lo llama |
+| Circuito semiabierto | Se cierra tras pruebas exitosas o se reabre si una falla |
+| Timeout o corte de red | Cuentan para abrir el circuito |
+| Todos los circuitos abiertos | Lanza `CircuitOpenError` sin hacer requests |
+| Stream con 429 inicial | Cambia de proveedor antes del primer fragmento |
+| Stream cortado a mitad | No cambia de proveedor y conserva el texto parcial |
+| Template de sistema | Las variables llegan como system y el ticket como mensaje del usuario |
+| Respuesta JSON | OpenAI recibe `response_format`; un JSON inválido pasa al siguiente proveedor y se cobra |
+
+#### Opción 2: manual, con la CLI
+
+En una terminal, levantás el servidor con el guion que quieras probar:
+
+```bash
+cd project
+python3 tests/fake_llm_server.py --port 8765 --anthropic 429:5 --openai 500,500,500
+```
+
+En otra, apuntás la CLI al servidor. Las variables de la shell tienen prioridad sobre el `.env`,
+y `--env /no/existe` evita usar tu configuración real:
+
+```bash
+cd project
+LLM_PRIMARY_PROVIDER=anthropic LLM_SECONDARY_PROVIDER=openai LLM_SYSTEM_PROMPT_FILE=default.md \
+ANTHROPIC_BASE_URL=http://127.0.0.1:8765 ANTHROPIC_API_KEY=test \
+OPENAI_BASE_URL=http://127.0.0.1:8765/v1 OPENAI_API_KEY=test \
+python3 src/main.py "hola" --env /no/existe/.env
+```
+
+Los logs muestran cada decisión del cliente, y el servidor imprime cada request que recibe. Con ese guion:
+
+```text
+[fake] anthropic 429:5    -> queda en espera, paso al siguiente proveedor
+[fake] openai    500      -> reintento 1
+[fake] openai    500      -> reintento 2
+[fake] openai    500      -> circuito open, paso al siguiente proveedor
+                             todos los proveedores con rate limit: espero 4.72s por anthropic
+[fake] anthropic ok       -> responde anthropic
+```
+
+Guiones útiles para probar:
+
+| Qué probar | Guion |
+|---|---|
+| Cambio de proveedor por 429 | `--anthropic 429:5` |
+| Espera cuando ambos dan 429 | `--anthropic 429:2 --openai 429:4` |
+| Error por espera demasiado larga | `--anthropic 429:30 --openai 429:60` |
+| Apertura del circuito | `--anthropic 500,500,500` |
+| Timeout | `--anthropic timeout --hang 70` (mayor que `ANTHROPIC_TIMEOUT_S`) |
+| Stream cortado | `--anthropic cut` y la CLI con `--stream` |
+
+Cada ejecución de la CLI crea un cliente nuevo, así que el estado de los circuitos no pasa de una ejecución
+a otra. Para ver un circuito abierto que se salta al proveedor, usá las pruebas automáticas.

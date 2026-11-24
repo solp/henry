@@ -58,7 +58,7 @@ class FakeProvider(lc.LLMProvider):
         yield lc.StreamChunk(completion=item)
 
 
-def ok(text="hola", i=1000, o=500, **usage):
+def ok(text='{"respuesta": "hola"}', i=1000, o=500, **usage):
     return lc.RawCompletion(text, lc.Usage(i, o, **usage), "end_turn", model=None, id="resp_1")
 
 
@@ -72,7 +72,8 @@ class ClientTests(unittest.TestCase):
     def test_success_and_cost(self):
         c = make_client(FakeProvider("a", script=[ok()]))
         r = c.complete("hi")
-        self.assertEqual((r.text, r.provider, r.attempts), ("hola", "a", 1))
+        self.assertEqual((r.text, r.provider, r.attempts), ('{"respuesta": "hola"}', "a", 1))
+        self.assertEqual(r.data, {"respuesta": "hola"})
         self.assertAlmostEqual(r.cost_usd, (1000 * 1 + 500 * 2) / 1e6)
         self.assertAlmostEqual(c.spent_usd, r.cost_usd)
         self.assertEqual(r.usage, lc.Usage(1000, 500))
@@ -103,7 +104,7 @@ class ClientTests(unittest.TestCase):
 
     def test_non_retryable_falls_back_immediately(self):
         a = FakeProvider("a", script=[lc.AuthError("bad key")])
-        b = FakeProvider("b", script=[ok("desde b")])
+        b = FakeProvider("b", script=[ok('{"desde": "b"}')])
         r = make_client(a, b).complete("hi")
         self.assertEqual((r.provider, a.calls), ("b", 1))
 
@@ -390,6 +391,13 @@ class OpenAIStreamTests(unittest.TestCase):
         self.assertEqual(p.complete("hola", system=None, max_tokens=10, temperature=None).text, "hola")
         self.assertNotIn("stream", self.calls[0])
         self.assertNotIn("stream_options", self.calls[0])
+        self.assertEqual(self.calls[0]["response_format"], {"type": "json_object"})
+
+    def test_stream_does_not_request_json(self):
+        u = SimpleNamespace(prompt_tokens=1, completion_tokens=1)
+        p = self.provider(FakeStream([chunk("x"), chunk(finish="stop"), chunk(empty=True, usage=u)]))
+        self.consume(p)
+        self.assertNotIn("response_format", self.calls[0])
 
     def test_stream_refusal(self):
         with self.assertRaises(lc.RefusalError):
@@ -495,7 +503,7 @@ class AnthropicBillingTests(unittest.TestCase):
         self.assertEqual(billed_from_anthropic(mid)[0], ("a", lc.Usage(500, 30)))
 
     def test_client_prices_each_model(self):
-        raw = lc.RawCompletion("hola", lc.Usage(1, 1), "end_turn", model="cheap",
+        raw = lc.RawCompletion('{"a": 1}', lc.Usage(1, 1), "end_turn", model="cheap",
                                billed=[("pricey", lc.Usage(1000, 0)), ("cheap", lc.Usage(1000, 0))])
         r = make_client(FakeProvider("a", script=[raw])).complete("hi")
         self.assertAlmostEqual(r.cost_usd, (1000 * 100 + 1000 * 1) / 1e6)
@@ -1801,6 +1809,74 @@ class ClientTemplateTests(unittest.TestCase):
         self.assertEqual((a.calls, b.calls), (0, 0))
 
 
+class JSONResponseTests(unittest.TestCase):
+    """complete() valida con json.loads; stream() no."""
+
+    def test_parses_objects_and_other_json_values(self):
+        for text, expected in (('{"a": 1}', {"a": 1}), ("[1, 2]", [1, 2]), ('"hola"', "hola"),
+                               ("3", 3), ("null", None), ('  {"a": 1}\n', {"a": 1})):
+            with self.subTest(text=text):
+                self.assertEqual(lc.parse_json_response(text), expected)
+
+    def test_accepts_markdown_fence(self):
+        for text in ('```json\n{"a": 1}\n```', '```\n{"a": 1}\n```', '  ```json {"a": 1} ```  '):
+            with self.subTest(text=text):
+                self.assertEqual(lc.parse_json_response(text), {"a": 1})
+
+    def test_rejects_invalid_json(self):
+        for text in ("", "hola", "{'a': 1}", '{"a": 1', 'Respuesta: {"a": 1}', '{"a": 1} y algo más',
+                     '```json\n{"a": \n```', "NaN y texto"):
+            with self.subTest(text=text), self.assertRaises(lc.InvalidJSONResponseError) as cm:
+                lc.parse_json_response(text, "p")
+            self.assertEqual((cm.exception.text, cm.exception.provider), (text, "p"))
+            self.assertFalse(cm.exception.retryable)
+
+    def test_response_has_parsed_data(self):
+        r = make_client(FakeProvider("a", script=[ok('{"category": "billing"}')])).complete("hi")
+        self.assertEqual(r.data, {"category": "billing"})
+        self.assertEqual(r.to_dict()["data"], {"category": "billing"})
+
+    def test_invalid_json_falls_back_and_is_charged(self):
+        a = FakeProvider("a", script=[ok("no es json")])
+        b = FakeProvider("b", script=[ok('{"ok": true}')])
+        c = make_client(a, b)
+        r = c.complete("hi")
+        self.assertEqual((r.provider, r.data, a.calls), ("b", {"ok": True}, 1))
+        stats = c.summary()["providers"]["a"]
+        self.assertEqual((stats["errors"], stats["ok"]), (1, 0))
+        self.assertAlmostEqual(stats["cost_usd"], (1000 * 1 + 500 * 2) / 1e6)
+        self.assertAlmostEqual(c.spent_usd, stats["cost_usd"] + r.cost_usd)
+
+    def test_invalid_json_everywhere(self):
+        c = make_client(FakeProvider("a", script=[ok("x")]), FakeProvider("b", script=[ok("y")]))
+        with self.assertRaises(lc.AllProvidersFailedError) as cm:
+            c.complete("hi")
+        self.assertEqual([type(e) for e in cm.exception.errors], [lc.InvalidJSONResponseError] * 2)
+
+    def test_invalid_json_does_not_open_circuit(self):
+        a = FakeProvider("a", script=[ok("x")] * 3)
+        b = FakeProvider("b", script=[ok()] * 3)
+        c = make_client(a, b, circuit_failure_threshold=1)
+        for _ in range(3):
+            c.complete("hi")
+        self.assertEqual((a.calls, c._circuits["a"].state), (3, lc.CIRCUIT_CLOSED))
+
+    def test_stream_is_not_validated(self):
+        s = make_client(FakeProvider("a", script=[["texto ", "libre"]])).stream("hi")
+        self.assertEqual("".join(s), "texto libre")
+        self.assertIsNone(s.response.data)
+
+    def test_anthropic_does_not_send_response_format(self):
+        p = AnthropicProvider("anthropic", "claude-opus-5-5", api_key="k")
+        calls = []
+        p._client = SimpleNamespace(messages=SimpleNamespace(
+            create=lambda **kw: calls.append(kw) or anthropic_message('{"a": 1}')))
+        p._sdk = fake_sdk()
+        p.complete("hola", system=None, max_tokens=10, temperature=None)
+        self.assertNotIn("response_format", calls[0])
+        self.assertNotIn("output_config", calls[0])
+
+
 class ClientSystemPromptTests(unittest.TestCase):
     """El cliente siempre usa el prompt de prompts/."""
 
@@ -1877,7 +1953,7 @@ class CLITests(unittest.TestCase):
         return code, out.getvalue()
 
     def test_complete_prints_response(self):
-        code, out = self.run_cli(make_client(FakeProvider("a", script=[ok("respuesta")])))
+        code, out = self.run_cli(make_client(FakeProvider("a", script=[ok('{"respuesta": "si"}')])))
         self.assertEqual(code, 0)
         self.assertIn("respuesta", out)
         self.assertIn("--- a / cheap", out)
@@ -1889,10 +1965,10 @@ class CLITests(unittest.TestCase):
         self.assertEqual(out.count("fragmentado"), 1)
 
     def test_forced_provider(self):
-        a, b = FakeProvider("a"), FakeProvider("b", script=[ok("desde b")])
+        a, b = FakeProvider("a"), FakeProvider("b", script=[ok('{"desde": "b"}')])
         code, out = self.run_cli(make_client(a, b), "--provider", "b")
         self.assertEqual((code, a.calls), (0, 0))
-        self.assertIn("desde b", out)
+        self.assertIn('{"desde": "b"}', out)
 
     def test_llm_error_returns_1(self):
         c = make_client(FakeProvider("a", script=[lc.AuthError("x")]),

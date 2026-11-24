@@ -57,6 +57,14 @@ class ProviderUnavailableError(LLMError):
     retryable = True
 
 
+class InvalidJSONResponseError(LLMError):
+    """complete() recibió una respuesta que no es JSON válido. `.text` tiene la respuesta."""
+
+    def __init__(self, message: str, *, text: str = "", **kwargs):
+        super().__init__(message, **kwargs)
+        self.text = text
+
+
 class PromptVariablesError(LLMError):
     """Las variables de la llamada no coinciden con las del template del prompt."""
 

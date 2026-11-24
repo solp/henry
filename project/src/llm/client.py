@@ -37,8 +37,10 @@ Uso rápido (con src/ en el path):
 
 from __future__ import annotations
 
+import json
 import logging
 import random
+import re
 import statistics
 import time
 from dataclasses import dataclass, field
@@ -59,6 +61,7 @@ from .errors import (  # noqa: F401  (re-exportados para quien importe este mód
     BudgetExceededError,
     CircuitOpenError,
     ConfigError,
+    InvalidJSONResponseError,
     LLMError,
     LLMTimeoutError,
     PromptVariablesError,
@@ -102,14 +105,34 @@ class LLMResponse:
     attempts: int             # intentos en ese proveedor (1 = sin reintentos)
     stop_reason: str | None = None
     id: str | None = None     # id de la respuesta en el proveedor
+    data: Any = None          # complete(): el JSON de `text` ya parseado; stream(): None
     raw: Any = field(default=None, repr=False, compare=False)  # respuesta original del SDK
 
     def to_dict(self) -> dict:
         """Todo menos `raw`, listo para loguear o serializar a JSON."""
-        return {"text": self.text, "provider": self.provider, "model": self.model,
+        return {"text": self.text, "data": self.data, "provider": self.provider, "model": self.model,
                 "usage": self.usage.to_dict(), "cost_usd": self.cost_usd,
                 "latency_ms": round(self.latency_ms, 1), "attempts": self.attempts,
                 "stop_reason": self.stop_reason, "id": self.id}
+
+
+_JSON_FENCE = re.compile(r"\s*```(?:json)?\s*(.*?)\s*```\s*", re.DOTALL)
+
+
+def parse_json_response(text: str, provider: str | None = None) -> Any:
+    """json.loads de la respuesta. Acepta el JSON envuelto en un bloque ```json ... ```,
+    que algunos modelos agregan aunque se les pida solo JSON."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    fenced = _JSON_FENCE.fullmatch(text or "")
+    if fenced:
+        try:
+            return json.loads(fenced.group(1))
+        except ValueError:
+            pass
+    raise InvalidJSONResponseError("la respuesta no es un JSON válido", provider=provider, text=text)
 
 
 @dataclass
@@ -328,9 +351,10 @@ class LLMClient:
     def complete(self, prompt: str, *, variables: Mapping[str, Any] | None = None,
                  max_tokens: int = 1024, temperature: float | None = None,
                  provider: str | None = None) -> LLMResponse:
-        """Pide el mensaje completo. `variables` completa el template de sistema.
-        Recorre los proveedores en orden: reintenta los errores transitorios y,
-        si un proveedor no responde, pasa al siguiente."""
+        """Pide el mensaje completo, en JSON: `resp.data` tiene el JSON ya parseado.
+        `variables` completa el template de sistema. Recorre los proveedores en orden:
+        reintenta los errores transitorios y, si un proveedor no responde o la
+        respuesta no es JSON válido, pasa al siguiente."""
         system = self._render_system(variables)
         errors: list[LLMError] = []
         for p in self._providers_to_try(self._candidates(provider), errors):
@@ -497,8 +521,26 @@ class LLMClient:
                 if self._should_retry(p, e, attempt, t0, errors):
                     continue
                 return None
-            return self._on_success(p, raw, attempt, t0)
+            try:
+                data = parse_json_response(raw.text, p.name)
+            except InvalidJSONResponseError as e:
+                self._record_invalid_json(p, raw, attempt, t0, e)
+                errors.append(e)
+                return None  # el modelo respondió, pero mal: se prueba el siguiente proveedor
+            return self._on_success(p, raw, attempt, t0, data)
         return None  # inalcanzable
+
+    def _record_invalid_json(self, p, raw: RawCompletion, attempt: int, t0: float,
+                             e: InvalidJSONResponseError) -> None:
+        """La respuesta se factura aunque no sirva. El proveedor está disponible, así que
+        cuenta como éxito para el circuito."""
+        latency = (self._clock() - t0) * 1000
+        model = raw.model if raw.model in self.pricing else p.model
+        cost = self._cost(p, raw, model)
+        self.spent_usd += cost
+        self._circuits[p.name].record_success()
+        self.records.append(CallRecord(p.name, model, False, latency, attempt, raw.usage, cost, str(e)))
+        log.warning("%s -> paso al siguiente proveedor (costo $%.6f)", e, cost)
 
     def _stream(self, candidates, prompt, system, max_tokens,
                 temperature) -> Generator[str, None, LLMResponse]:
@@ -566,7 +608,7 @@ class LLMClient:
         errors.append(e)
         return False
 
-    def _on_success(self, p, raw: RawCompletion, attempt: int, t0: float) -> LLMResponse:
+    def _on_success(self, p, raw: RawCompletion, attempt: int, t0: float, data: Any = None) -> LLMResponse:
         self._cooldown_until.pop(p.name, None)
         self._rate_limit_strikes.pop(p.name, None)
         self._circuits[p.name].record_success()
@@ -580,7 +622,7 @@ class LLMClient:
         log.info("[%s/%s] ok %.0f ms, %d in + %d out tokens, $%.6f", p.name, model, latency,
                  raw.usage.input_tokens, raw.usage.output_tokens, cost)
         return LLMResponse(raw.text, p.name, model, raw.usage, cost, latency, attempt,
-                           raw.stop_reason, raw.id, raw.raw)
+                           raw.stop_reason, raw.id, data=data, raw=raw.raw)
 
     def _cost(self, p, raw: RawCompletion, model: str) -> float:
         if raw.billed is None:
@@ -597,7 +639,8 @@ class LLMClient:
         cost = price.cost(usage)
         self.spent_usd += cost
         self.records.append(CallRecord(p.name, p.model, False, latency, attempt, usage, cost, error))
-        log.warning("[%s] %s (costo estimado $%.6f)", p.name, error, cost)
+        message = error if error.startswith("[") else f"[{p.name}] {error}"  # los LLMError ya traen el proveedor
+        log.warning("%s (costo estimado $%.6f)", message, cost)
 
     def _backoff(self, attempt: int, err: LLMError) -> float:
         # Errores transitorios que no son 429: si el server manda Retry-After, se respeta (con tope).

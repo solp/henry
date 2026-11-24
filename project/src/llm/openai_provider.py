@@ -41,6 +41,8 @@ class OpenAIProvider(LLMProvider):
     def complete(self, prompt, *, system, max_tokens, temperature):
         client = self._get_client()
         kwargs = self._request(prompt, system, max_tokens, temperature)
+        # complete() siempre pide JSON; el cliente lo valida con json.loads.
+        kwargs["response_format"] = {"type": "json_object"}
         try:
             r = client.chat.completions.create(**kwargs)
         except self._sdk.APIError as e:
