@@ -16,6 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from llm import client as lc  # noqa: E402
 from llm.anthropic_provider import AnthropicProvider  # noqa: E402
 from llm.prompt_template import PromptTemplate  # noqa: E402
+from llm.schemas import CATEGORIAS, ClasificacionTicket  # noqa: E402
+from pydantic import ValidationError  # noqa: E402
 from config.config import (  # noqa: E402
     REQUIRES_SYSTEM_PROMPT_KEY,
     SYSTEM_PROMPT_FILE_KEY,
@@ -34,9 +36,11 @@ class FakeProvider(lc.LLMProvider):
         super().__init__(name, model)
         self.script = list(script)
         self.calls = 0
+        self.systems = []  # system recibido en cada complete()
 
     def complete(self, prompt, *, system, max_tokens, temperature):
         self.calls += 1
+        self.systems.append(system)
         item = self.script.pop(0)
         if isinstance(item, Exception):
             raise item
@@ -60,6 +64,9 @@ class FakeProvider(lc.LLMProvider):
 
 def ok(text='{"respuesta": "hola"}', i=1000, o=500, **usage):
     return lc.RawCompletion(text, lc.Usage(i, o, **usage), "end_turn", model=None, id="resp_1")
+
+
+CATEGORIA_OK = '{"categoria": "billing"}'  # respuesta que cumple ClasificacionTicket
 
 
 def make_client(primary, secondary=None, optional=None, **kw):
@@ -1578,7 +1585,8 @@ class SystemPromptCLITests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.prompts = Path(tmp.name)
-        (self.prompts / "soporte.md").write_text("Sos soporte.", encoding="utf-8")
+        # La CLI siempre completa {categorias} y valida con ClasificacionTicket.
+        (self.prompts / "soporte.md").write_text("Sos soporte. {categorias}", encoding="utf-8")
 
     def settings(self, file_name, required="false"):
         return {SYSTEM_PROMPT_FILE_KEY: file_name, REQUIRES_SYSTEM_PROMPT_KEY: required,
@@ -1602,13 +1610,15 @@ class SystemPromptCLITests(unittest.TestCase):
             code = cli.main(["pregunta", "--env", "/no/existe/.env", *args])
         return code, out.getvalue(), created.get("anthropic")
 
+    SYSTEM = "Sos soporte. " + ", ".join(CATEGORIAS)
+
     def test_complete_uses_configured_file(self):
-        code, _, a = self.run_cli("soporte.md", [ok()])
-        self.assertEqual((code, a.system), (0, "Sos soporte."))
+        code, _, a = self.run_cli("soporte.md", [ok(CATEGORIA_OK)])
+        self.assertEqual((code, a.system), (0, self.SYSTEM))
 
     def test_stream_uses_configured_file(self):
         code, _, a = self.run_cli("soporte.md", [["hola"]], "--stream")
-        self.assertEqual((code, a.system), (0, "Sos soporte."))
+        self.assertEqual((code, a.system), (0, self.SYSTEM))
 
     def test_cli_does_not_accept_system_argument(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
@@ -1622,7 +1632,7 @@ class SystemPromptCLITests(unittest.TestCase):
 
     def test_not_required_missing_file_runs_without_system(self):
         with self.assertLogs("llm", level="WARNING"):
-            code, _, a = self.run_cli("no-existe.md", [ok()])
+            code, _, a = self.run_cli("no-existe.md", [ok(CATEGORIA_OK)])
         self.assertEqual((code, a.calls, a.system), (0, 1, None))
 
     def test_invalid_requires_value_returns_2(self):
@@ -1631,12 +1641,13 @@ class SystemPromptCLITests(unittest.TestCase):
 
 
     def test_var_arguments_complete_template(self):
-        (self.prompts / "v.py").write_text('TEMPLATE = "Soporte de {empresa}, {prioridad}"', encoding="utf-8")
-        code, _, a = self.run_cli("v.py", [ok()], "--var", "empresa=Acme", "--var", "prioridad=a=b")
-        self.assertEqual((code, a.system), (0, "Soporte de Acme, a=b"))
+        (self.prompts / "v.py").write_text('TEMPLATE = "Soporte de {empresa}, {prioridad}. {categorias}"',
+                                           encoding="utf-8")
+        code, _, a = self.run_cli("v.py", [ok(CATEGORIA_OK)], "--var", "empresa=Acme", "--var", "prioridad=a=b")
+        self.assertEqual((code, a.system), (0, "Soporte de Acme, a=b. " + ", ".join(CATEGORIAS)))
 
     def test_missing_var_returns_1_without_calling(self):
-        (self.prompts / "v.py").write_text('TEMPLATE = "Soporte de {empresa}"', encoding="utf-8")
+        (self.prompts / "v.py").write_text('TEMPLATE = "Soporte de {empresa}. {categorias}"', encoding="utf-8")
         code, out, a = self.run_cli("v.py", [ok()])
         self.assertEqual((code, a.calls), (1, 0))
         self.assertIn("empresa", out)
@@ -1877,6 +1888,82 @@ class JSONResponseTests(unittest.TestCase):
         self.assertNotIn("output_config", calls[0])
 
 
+class ClasificacionTicketTests(unittest.TestCase):
+    """schemas.ClasificacionTicket: {"categoria": <una de las válidas>} y nada más."""
+
+    def test_accepts_every_valid_category(self):
+        for cat in CATEGORIAS:
+            with self.subTest(cat=cat):
+                self.assertEqual(ClasificacionTicket.model_validate({"categoria": cat}).categoria, cat)
+
+    def test_rejects_invalid_payloads(self):
+        for data in ({"categoria": "otra"}, {"categoria": "Billing"}, {"categoria": ""}, {},
+                     {"categoria": None}, {"categoria": 1}, {"category": "billing"},
+                     {"categoria": "billing", "extra": 1}, ["billing"], "billing"):
+            with self.subTest(data=data), self.assertRaises(ValidationError):
+                ClasificacionTicket.model_validate(data)
+
+    def test_categorias_come_from_the_class(self):
+        self.assertEqual(CATEGORIAS, ("billing", "technical", "account", "other"))
+        schema = ClasificacionTicket.model_json_schema()
+        self.assertEqual(schema["properties"]["categoria"]["enum"], list(CATEGORIAS))
+        self.assertFalse(schema["additionalProperties"])
+
+
+class ResponseModelTests(unittest.TestCase):
+    """complete(response_model=...): un JSON fuera de formato se trata igual que un JSON inválido."""
+
+    Model = ClasificacionTicket
+
+    def test_data_is_model_instance(self):
+        r = make_client(FakeProvider("a", script=[ok('{"categoria": "billing"}')])).complete(
+            "hi", response_model=self.Model)
+        self.assertIsInstance(r.data, self.Model)
+        self.assertEqual(r.data.categoria, "billing")
+        self.assertEqual(r.to_dict()["data"], {"categoria": "billing"})
+
+    def test_schema_error_falls_back_without_retrying_and_is_charged(self):
+        a = FakeProvider("a", script=[ok('{"categoria": "otra"}'), ok('{"categoria": "billing"}')])
+        b = FakeProvider("b", script=[ok('{"categoria": "technical"}')])
+        c = make_client(a, b)
+        r = c.complete("hi", response_model=self.Model)
+        self.assertEqual((r.provider, r.data.categoria, a.calls, b.calls), ("b", "technical", 1, 1))
+        stats = c.summary()["providers"]["a"]
+        self.assertEqual((stats["errors"], stats["ok"]), (1, 0))
+        self.assertGreater(stats["cost_usd"], 0)
+
+    def test_schema_error_everywhere(self):
+        c = make_client(FakeProvider("a", script=[ok('{"categoria": "otra"}')]),
+                        FakeProvider("b", script=[ok("no es json")]))
+        with self.assertRaises(lc.AllProvidersFailedError) as cm:
+            c.complete("hi", response_model=self.Model)
+        schema_error, json_error = cm.exception.errors
+        self.assertIs(type(schema_error), lc.InvalidResponseSchemaError)
+        self.assertIs(type(json_error), lc.InvalidJSONResponseError)
+        self.assertIsInstance(schema_error, lc.InvalidJSONResponseError)
+        self.assertFalse(schema_error.retryable)
+        self.assertEqual((schema_error.provider, schema_error.text), ("a", '{"categoria": "otra"}'))
+        self.assertEqual(schema_error.errors[0]["loc"], ("categoria",))
+        self.assertIn("categoria", str(schema_error))
+
+    def test_schema_error_does_not_open_circuit(self):
+        a = FakeProvider("a", script=[ok('{"categoria": "x"}')] * 3)
+        b = FakeProvider("b", script=[ok('{"categoria": "billing"}')] * 3)
+        c = make_client(a, b, circuit_failure_threshold=1)
+        for _ in range(3):
+            c.complete("hi", response_model=self.Model)
+        self.assertEqual((a.calls, c._circuits["a"].state), (3, lc.CIRCUIT_CLOSED))
+
+    def test_fenced_json_is_validated(self):
+        r = make_client(FakeProvider("a", script=[ok('```json\n{"categoria": "technical"}\n```')])).complete(
+            "hi", response_model=self.Model)
+        self.assertEqual(r.data.categoria, "technical")
+
+    def test_without_model_any_json_is_accepted(self):
+        r = make_client(FakeProvider("a", script=[ok('{"otra": 1}')])).complete("hi")
+        self.assertEqual(r.data, {"otra": 1})
+
+
 class ClientSystemPromptTests(unittest.TestCase):
     """El cliente siempre usa el prompt de prompts/."""
 
@@ -1953,9 +2040,9 @@ class CLITests(unittest.TestCase):
         return code, out.getvalue()
 
     def test_complete_prints_response(self):
-        code, out = self.run_cli(make_client(FakeProvider("a", script=[ok('{"respuesta": "si"}')])))
+        code, out = self.run_cli(make_client(FakeProvider("a", script=[ok('{"categoria": "billing"}')])))
         self.assertEqual(code, 0)
-        self.assertIn("respuesta", out)
+        self.assertIn('{"categoria": "billing"}', out)
         self.assertIn("--- a / cheap", out)
         self.assertIn('"spent_usd"', out)
 
@@ -1965,10 +2052,10 @@ class CLITests(unittest.TestCase):
         self.assertEqual(out.count("fragmentado"), 1)
 
     def test_forced_provider(self):
-        a, b = FakeProvider("a"), FakeProvider("b", script=[ok('{"desde": "b"}')])
+        a, b = FakeProvider("a"), FakeProvider("b", script=[ok('{"categoria": "other"}')])
         code, out = self.run_cli(make_client(a, b), "--provider", "b")
         self.assertEqual((code, a.calls), (0, 0))
-        self.assertIn('{"desde": "b"}', out)
+        self.assertIn('{"categoria": "other"}', out)
 
     def test_llm_error_returns_1(self):
         c = make_client(FakeProvider("a", script=[lc.AuthError("x")]),
@@ -1977,6 +2064,43 @@ class CLITests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("ERROR:", out)
         self.assertIn('"spent_usd"', out)  # las métricas se muestran igual
+
+    def test_template_with_categorias_validates_response(self):
+        a = FakeProvider("a", script=[ok('{"categoria": "otra"}')])
+        b = FakeProvider("b", script=[ok('{"categoria": "technical"}')])
+        c = make_client(a, b, system_prompt="Categorias validas: {categorias}. Responde en JSON.")
+        code, out = self.run_cli(c)
+        self.assertEqual((code, a.calls, b.calls), (0, 1, 1))
+        self.assertIn("--- b / ", out)
+        self.assertEqual(b.systems[-1], "Categorias validas: " + ", ".join(CATEGORIAS) + ". Responde en JSON.")
+
+    def test_template_with_categorias_invalid_everywhere_returns_1(self):
+        c = make_client(FakeProvider("a", script=[ok('{"respuesta": "x"}')]),
+                        FakeProvider("b", script=[ok('{"categoria": "Billing"}')]),
+                        system_prompt="Categorias: {categorias}")
+        code, out = self.run_cli(c)
+        self.assertEqual(code, 1)
+        self.assertIn("ClasificacionTicket", out)
+
+    def test_categorias_from_console_are_ignored(self):
+        a = FakeProvider("a", script=[ok('{"categoria": "billing"}')])
+        c = make_client(a, system_prompt="Categorias: {categorias}")
+        code, _ = self.run_cli(c, "--var", "categorias=otra")
+        self.assertEqual(code, 0)
+        self.assertEqual(a.systems[-1], "Categorias: " + ", ".join(CATEGORIAS))
+
+    def test_response_is_always_validated(self):
+        c = make_client(FakeProvider("a", script=[ok('{"libre": 1}')]),
+                        FakeProvider("b", script=[ok('{"categoria": "account"}')]))
+        code, out = self.run_cli(c)
+        self.assertEqual(code, 0)
+        self.assertIn("--- b / ", out)
+
+    def test_template_without_categorias_fails(self):
+        c = make_client(FakeProvider("a"), system_prompt="Sos soporte.")
+        code, out = self.run_cli(c)
+        self.assertEqual(code, 1)
+        self.assertIn("categorias", out)
 
     def test_stream_error_returns_1(self):
         c = make_client(FakeProvider("a", script=[["Ho", lc.ProviderUnavailableError("corte")]]))

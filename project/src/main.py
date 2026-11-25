@@ -13,6 +13,7 @@ import os
 from config.config import DEFAULT_ENV_FILE, load_env_file
 from llm.errors import ConfigError, LLMError
 from llm.client import LLMClient
+from llm.schemas import CATEGORIAS, ClasificacionTicket
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -40,7 +41,11 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as e:
         print(f"ERROR de configuración: {e}")
         return 2
-    
+
+    # Las categorías no vienen de la consola: salen de ClasificacionTicket, y la respuesta
+    # se valida contra esa clase.
+    variables["categorias"] = list(CATEGORIAS)
+
     try:
         if args.stream:
             stream = client.stream(args.prompt, variables=variables, max_tokens=args.max_tokens,
@@ -51,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
             r = stream.response
         else:
             r = client.complete(args.prompt, variables=variables, max_tokens=args.max_tokens,
-                                provider=args.provider)
+                                provider=args.provider, response_model=ClasificacionTicket)
     except LLMError as e:
         print(f"ERROR: {e}")
         return 1

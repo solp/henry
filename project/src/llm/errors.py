@@ -65,6 +65,15 @@ class InvalidJSONResponseError(LLMError):
         self.text = text
 
 
+class InvalidResponseSchemaError(InvalidJSONResponseError):
+    """El JSON es válido pero no cumple el `response_model` de pydantic.
+    `.errors` tiene el detalle de pydantic (campo, tipo de error, mensaje)."""
+
+    def __init__(self, message: str, *, errors: list | None = None, **kwargs):
+        super().__init__(message, **kwargs)
+        self.errors = errors or []
+
+
 class PromptVariablesError(LLMError):
     """Las variables de la llamada no coinciden con las del template del prompt."""
 

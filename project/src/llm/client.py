@@ -46,6 +46,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Generator, Iterator, Mapping
 
+from pydantic import BaseModel, ValidationError
+
 from config.config import load_system_prompt
 
 from .circuit_breaker import (  # noqa: F401  (re-exportados)
@@ -62,6 +64,7 @@ from .errors import (  # noqa: F401  (re-exportados para quien importe este mód
     CircuitOpenError,
     ConfigError,
     InvalidJSONResponseError,
+    InvalidResponseSchemaError,
     LLMError,
     LLMTimeoutError,
     PromptVariablesError,
@@ -105,12 +108,14 @@ class LLMResponse:
     attempts: int             # intentos en ese proveedor (1 = sin reintentos)
     stop_reason: str | None = None
     id: str | None = None     # id de la respuesta en el proveedor
-    data: Any = None          # complete(): el JSON de `text` ya parseado; stream(): None
+    data: Any = None          # complete(): el JSON de `text` ya parseado (o la instancia del
+                              # response_model); stream(): None
     raw: Any = field(default=None, repr=False, compare=False)  # respuesta original del SDK
 
     def to_dict(self) -> dict:
         """Todo menos `raw`, listo para loguear o serializar a JSON."""
-        return {"text": self.text, "data": self.data, "provider": self.provider, "model": self.model,
+        data = self.data.model_dump() if isinstance(self.data, BaseModel) else self.data
+        return {"text": self.text, "data": data, "provider": self.provider, "model": self.model,
                 "usage": self.usage.to_dict(), "cost_usd": self.cost_usd,
                 "latency_ms": round(self.latency_ms, 1), "attempts": self.attempts,
                 "stop_reason": self.stop_reason, "id": self.id}
@@ -133,6 +138,19 @@ def parse_json_response(text: str, provider: str | None = None) -> Any:
         except ValueError:
             pass
     raise InvalidJSONResponseError("la respuesta no es un JSON válido", provider=provider, text=text)
+
+
+def validate_response(data: Any, model: type[BaseModel], text: str = "",
+                      provider: str | None = None) -> BaseModel:
+    """Valida el JSON ya parseado contra el modelo pydantic."""
+    try:
+        return model.model_validate(data)
+    except ValidationError as e:
+        detail = "; ".join(f"{'.'.join(map(str, err['loc'])) or '(raíz)'}: {err['msg']}"
+                           for err in e.errors())
+        raise InvalidResponseSchemaError(
+            f"la respuesta no cumple el formato {model.__name__}: {detail}",
+            provider=provider, text=text, errors=e.errors(include_url=False)) from None
 
 
 @dataclass
@@ -350,11 +368,15 @@ class LLMClient:
     #TODO: idempotencia por id y el cliente deberia validar su payload
     def complete(self, prompt: str, *, variables: Mapping[str, Any] | None = None,
                  max_tokens: int = 1024, temperature: float | None = None,
-                 provider: str | None = None) -> LLMResponse:
+                 provider: str | None = None,
+                 response_model: type[BaseModel] | None = None) -> LLMResponse:
         """Pide el mensaje completo, en JSON: `resp.data` tiene el JSON ya parseado.
-        `variables` completa el template de sistema. Recorre los proveedores en orden:
-        reintenta los errores transitorios y, si un proveedor no responde o la
-        respuesta no es JSON válido, pasa al siguiente."""
+        Con `response_model` (pydantic), además lo valida y `resp.data` es una
+        instancia del modelo. `variables` completa el template de sistema.
+
+        Recorre los proveedores en orden: reintenta los errores transitorios y, si
+        un proveedor no responde o la respuesta no es JSON válido o no cumple el
+        modelo, pasa al siguiente (sin reintentar en el mismo)."""
         system = self._render_system(variables)
         errors: list[LLMError] = []
         for p in self._providers_to_try(self._candidates(provider), errors):
@@ -362,7 +384,8 @@ class LLMClient:
             if not self._within_budget(p, price, prompt, system, max_tokens, errors):
                 continue
 
-            resp = self._call_with_retries(p, price, prompt, system, max_tokens, temperature, errors)
+            resp = self._call_with_retries(p, price, prompt, system, max_tokens, temperature, errors,
+                                           response_model)
             if resp is not None:
                 return resp
         raise self._final_error(errors)
@@ -512,7 +535,8 @@ class LLMClient:
                 provider=p.name)
 
     def _call_with_retries(self, p, price, prompt, system, max_tokens, temperature,
-                           errors: list[LLMError]) -> LLMResponse | None:
+                           errors: list[LLMError],
+                           response_model: type[BaseModel] | None = None) -> LLMResponse | None:
         for attempt in range(1, self.max_retries + 2):
             t0 = self._clock()
             try:
@@ -523,7 +547,9 @@ class LLMClient:
                 return None
             try:
                 data = parse_json_response(raw.text, p.name)
-            except InvalidJSONResponseError as e:
+                if response_model is not None:
+                    data = validate_response(data, response_model, raw.text, p.name)
+            except InvalidJSONResponseError as e:  # incluye InvalidResponseSchemaError
                 self._record_invalid_json(p, raw, attempt, t0, e)
                 errors.append(e)
                 return None  # el modelo respondió, pero mal: se prueba el siguiente proveedor

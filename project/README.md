@@ -30,6 +30,7 @@ project/
 │       ├── openai_provider.py     OpenAIProvider
 │       ├── anthropic_provider.py  AnthropicProvider
 │       ├── prompt_template.py     PromptTemplate: valida el template y arma el system final
+│       ├── schemas.py             modelos pydantic de la respuesta (ClasificacionTicket)
 │       └── prompts/               templates de sistema versionados (LLM_SYSTEM_PROMPT_FILE)
 └── tests/
     └── test_llm_conector.py
@@ -54,7 +55,7 @@ python3 project/src/main.py "Resumí esto en 3 líneas: ..." --max-tokens 300
 python3 project/src/main.py "hola" --provider openai          # forzar un proveedor (sin fallback)
 python3 project/src/main.py "Contame un cuento" --stream      # mostrar el texto a medida que llega
 python3 project/src/main.py "Me cobraron dos veces" --var empresa=TicketFlow \
-  --var categorias=billing,technical --var prioridad=alta     # variables del template de sistema
+  --var prioridad=alta     # variables del template (las categorías salen de ClasificacionTicket)
 python3 project/src/main.py "hola" --env otra/ruta/.env       # usar otro archivo de configuración
 ```
 
@@ -130,9 +131,10 @@ resp = client.complete(
     "Me cobraron dos veces este mes",     # mensaje del usuario (el ticket)
     variables={
         "empresa": "TicketFlow",
-        "categorias": ["billing", "technical", "account", "other"],
+        "categorias": CATEGORIAS,         # de llm.schemas: las mismas que valida ClasificacionTicket
         "prioridad": "alta",
     },
+    response_model=ClasificacionTicket,
 )
 ```
 
@@ -173,7 +175,7 @@ print(client.system_prompt_variables)        # variables que hay que pasar en ca
 
 ```python
 resp = client.complete("Me cobraron dos veces", variables={...})
-print(resp.data["category"])
+print(resp.data["categoria"])
 ```
 
 | Proveedor | Cómo se pide el JSON |
@@ -185,6 +187,41 @@ print(resp.data["category"])
 - **Si la respuesta no es JSON válido,** se lanza `InvalidJSONResponseError` y se pasa al siguiente proveedor. Esa llamada se cobra igual y no cuenta como falla para el circuit breaker, porque el proveedor respondió.
 - Se acepta el JSON envuelto en un bloque ` ```json ... ``` `, que algunos modelos agregan.
 - `stream()` no pide ni valida JSON: entrega texto libre y `response.data` queda en `None`.
+
+#### Formato de la respuesta con pydantic
+
+La respuesta esperada se declara como una clase de pydantic, con sus restricciones, en `src/llm/schemas.py`:
+
+```python
+Categoria = Literal["billing", "technical", "account", "other"]
+CATEGORIAS = get_args(Categoria)   # ("billing", "technical", "account", "other")
+
+class ClasificacionTicket(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    categoria: Categoria = Field(description="categoría del ticket; distingue mayúsculas")
+```
+
+Se pasa como `response_model`: además de ser JSON, la respuesta tiene que cumplir la clase, y `resp.data` es una instancia de ella:
+
+```python
+from llm.schemas import CATEGORIAS, ClasificacionTicket
+
+resp = client.complete("Me cobraron dos veces",
+                       variables={"empresa": "ACME", "categorias": CATEGORIAS, "prioridad": "alta"},
+                       response_model=ClasificacionTicket)
+print(resp.data.categoria)   # "billing", ya validado
+```
+
+- **Las categorías se declaran una sola vez,** en el `Literal`. `CATEGORIAS` sale de ese mismo tipo y es lo que se le pasa al template, así lo que se le pide al modelo y lo que se valida no pueden quedar distintos. Para agregar una categoría, se agrega al `Literal`.
+- **Qué se rechaza:**
+  - `Literal`: una categoría fuera de la lista (distingue mayúsculas: `"Billing"` no vale) o vacía.
+  - `strict=True`: un valor que no sea texto (`1`, `null`), sin convertirlo.
+  - Campo obligatorio: que falte `categoria` (por ejemplo, si viene `"category"`).
+  - `extra="forbid"`: cualquier campo de más.
+- **Si no cumple,** se lanza `InvalidResponseSchemaError`, que es un `InvalidJSONResponseError`, y se trata igual: **no se reintenta en el mismo proveedor**, se pasa al siguiente, se cobra y no cuenta para el circuit breaker. `.errors` tiene el detalle de pydantic y `.text` la respuesta.
+- **En la CLI se aplica siempre:** completa `{categorias}` con `CATEGORIAS` y valida con `ClasificacionTicket`. Las categorías no se reciben desde la consola: un `--var categorias=...` se reemplaza. Por eso el template configurado tiene que usar `{categorias}` (como `system_v3.py`); con uno que no la use, como `default.md`, la llamada falla con `PromptVariablesError`.
+- Para otro formato de respuesta, se declara otra clase en `schemas.py` y se pasa como `response_model`.
 
 ### Mensaje completo o de a fragmentos
 
@@ -252,6 +289,7 @@ Todos heredan de `LLMError` (en `llm/errors.py`); el código que usa el conector
 | `LLMTimeoutError` | timeout / 408 | Sí, hasta agotar reintentos o abrir el circuito |
 | `ProviderUnavailableError` | 5xx, 529, error de red | Sí, hasta agotar reintentos o abrir el circuito |
 | `InvalidJSONResponseError` | La respuesta de `complete()` no es JSON válido; `.text` tiene la respuesta | No → siguiente proveedor |
+| `InvalidResponseSchemaError` | El JSON no cumple el `response_model`; `.errors` tiene el detalle de pydantic | No → siguiente proveedor |
 | `PromptVariablesError` | Las `variables` de la llamada no coinciden con las del template | No, falla antes de llamar |
 | `CircuitOpenError` | El circuito del proveedor está abierto por 5xx, timeouts o red. Se lanza si todos están abiertos; `.retry_after_s` indica la próxima prueba (`None` si se agotaron) | No |
 | `AuthError` | 401/402/403, falta API key | No → siguiente proveedor |
