@@ -43,6 +43,8 @@ import random
 import re
 import statistics
 import time
+import uuid
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Any, Callable, Generator, Iterator, Mapping
 
@@ -75,6 +77,7 @@ from .errors import (  # noqa: F401  (re-exportados para quien importe este mód
     http_errors,
     map_sdk_error,
 )
+from .metrics import METRICS_FILE_KEY, MetricsSink, metrics_from_settings
 from .prompt_template import PromptTemplate
 from .provider import (  # noqa: F401  (re-exportados)
     DEFAULT_MODELS,
@@ -164,6 +167,56 @@ class CallRecord:
     cost_usd: float = 0.0
     error: str | None = None
     ts: float = field(default_factory=time.time)
+    error_type: str | None = None     # clase del error (RateLimitError, LLMTimeoutError...)
+    status_code: int | None = None    # HTTP, si el error lo trae
+    decision: str | None = None       # qué hizo el cliente después: "retry" o "next_provider"
+
+    def to_metrics(self) -> dict:
+        return {"provider": self.provider, "model": self.model, "attempt": self.attempt,
+                "ok": self.ok, "error_type": self.error_type, "status_code": self.status_code,
+                "error": self.error, "decision": self.decision,
+                "latency_s": round(self.latency_ms / 1000, 3), "tokens": _tokens(self.usage),
+                "cost_usd": round(self.cost_usd, 8)}
+
+
+def _tokens(u: Usage) -> dict:
+    """prompt incluye los tokens de caché; completion incluye los de razonamiento."""
+    prompt = u.input_tokens + u.cache_read_tokens + u.cache_write_tokens
+    return {"prompt": prompt, "completion": u.output_tokens, "total": prompt + u.output_tokens}
+
+
+class _RequestErrors(list):
+    """Errores de un request (para el error final) y proveedores salteados sin hacer
+    un intento HTTP (circuito abierto, en espera por 429, presupuesto)."""
+
+    def __init__(self):
+        super().__init__()
+        self.skipped: list[dict] = []
+
+    def skip(self, provider: str, reason: str, e: LLMError) -> None:
+        self.append(e)
+        self.skipped.append({"provider": provider, "reason": reason, "error_type": type(e).__name__,
+                             "error": str(e)})
+
+
+def _skip(errors: list, provider: str, reason: str, e: LLMError) -> None:
+    if isinstance(errors, _RequestErrors):
+        errors.skip(provider, reason, e)
+    else:
+        errors.append(e)
+
+
+@dataclass
+class _Trace:
+    """Estado del cliente al empezar un request, para armar su registro de métricas."""
+    kind: str
+    started: datetime
+    t0: float
+    first_record: int
+    slept_s: float
+    waits: int
+    circuits: dict
+    errors: _RequestErrors = field(default_factory=_RequestErrors)
 
 
 class LLMStream:
@@ -230,6 +283,7 @@ class LLMClient:
         circuit_max_opens: int = 5,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.perf_counter,
+        metrics: MetricsSink | None = None,
     ):
         if primary is None or secondary is None:
             raise ConfigError("se necesitan un proveedor primario y uno secundario")
@@ -259,6 +313,10 @@ class LLMClient:
         self._system_template = PromptTemplate(system_prompt) if system_prompt else None
         self._sleep = sleep
         self._clock = clock
+        # Recibe un dict por cada complete()/stream() (p. ej. JsonlMetricsWriter); None: no se registra.
+        self.metrics = metrics
+        self._slept_s = 0.0          # total esperado (backoff y 429), para medir cada request
+        self._rate_limit_waits = 0
         self.spent_usd = 0.0
         self.records: list[CallRecord] = []
         # Rate limit por proveedor: hasta cuándo espera y cuántos 429 seguidos lleva.
@@ -345,6 +403,7 @@ class LLMClient:
             circuit_open_s=get("LLM_CB_OPEN_S", 30.0, float),
             circuit_half_open_successes=get("LLM_CB_HALF_OPEN_SUCCESSES", 2, int),
             circuit_max_opens=get("LLM_CB_MAX_OPENS", 5, int),
+            metrics=metrics_from_settings(get(METRICS_FILE_KEY)),
         )
         client_kwargs.update(overrides)
         client_kwargs["system_prompt"] = system_prompt
@@ -377,8 +436,19 @@ class LLMClient:
         Recorre los proveedores en orden: reintenta los errores transitorios y, si
         un proveedor no responde o la respuesta no es JSON válido o no cumple el
         modelo, pasa al siguiente (sin reintentar en el mismo)."""
+        trace = self._trace_start("complete")
+        try:
+            resp = self._complete(prompt, variables, max_tokens, temperature, provider,
+                                  response_model, trace.errors)
+        except LLMError as e:
+            self._trace_end(trace, error=e)
+            raise
+        self._trace_end(trace, response=resp)
+        return resp
+
+    def _complete(self, prompt, variables, max_tokens, temperature, provider, response_model,
+                  errors: list[LLMError]) -> LLMResponse:
         system = self._render_system(variables)
-        errors: list[LLMError] = []
         for p in self._providers_to_try(self._candidates(provider), errors):
             price = self.pricing[p.model]
             if not self._within_budget(p, price, prompt, system, max_tokens, errors):
@@ -401,7 +471,22 @@ class LLMClient:
         """
         candidates = self._candidates(provider)
         system = self._render_system(variables)  # si faltan variables, falla acá y no al iterar
-        return LLMStream(self._stream(candidates, prompt, system, max_tokens, temperature))
+        return LLMStream(self._traced_stream(candidates, prompt, system, max_tokens, temperature))
+
+    def _traced_stream(self, candidates, prompt, system, max_tokens,
+                       temperature) -> Generator[str, None, LLMResponse]:
+        # Empieza a medir recién cuando el consumidor empieza a recorrer el stream.
+        trace = self._trace_start("stream")
+        try:
+            resp = yield from self._stream(candidates, prompt, system, max_tokens, temperature, trace.errors)
+        except LLMError as e:
+            self._trace_end(trace, error=e)
+            raise
+        except GeneratorExit:
+            self._trace_end(trace, cancelled=True)
+            raise
+        self._trace_end(trace, response=resp)
+        return resp
 
     def reset_circuit(self, provider: str) -> None:
         """Cierra el circuito a mano, por ejemplo cuando se agotaron las aperturas."""
@@ -446,7 +531,7 @@ class LLMClient:
             limited = []
             for p in remaining:
                 if not self._circuits[p.name].allow(self._clock()):
-                    errors.append(self._circuit_open_error(p))
+                    _skip(errors, p.name, "circuit_open", self._circuit_open_error(p))
                     continue
                 if self._cooldown_until.get(p.name, 0) > self._clock():
                     limited.append(p)
@@ -459,8 +544,10 @@ class LLMClient:
                 return
             if waits >= self.max_retries:
                 failed = {e.provider for e in errors}
-                errors.extend(RateLimitError("en espera por un 429 anterior", provider=p.name)
-                              for p in limited if p.name not in failed)
+                for p in limited:
+                    if p.name not in failed:
+                        _skip(errors, p.name, "rate_limited",
+                              RateLimitError("en espera por un 429 anterior", provider=p.name))
                 return
             self._wait_for_release(limited)
             remaining = limited
@@ -486,7 +573,8 @@ class LLMClient:
                 f"hay que esperar {wait:.1f}s y el máximo configurado es {self.backoff_max_s:.1f}s",
                 provider=first.name, status_code=429, retry_after_s=wait)
         log.info("todos los proveedores con rate limit: espero %.2fs por %s", wait, first.name)
-        self._sleep(wait)
+        self._rate_limit_waits += 1
+        self._pause(wait)
         for p in limited:
             if self._cooldown_until[p.name] <= until:
                 del self._cooldown_until[p.name]
@@ -503,7 +591,7 @@ class LLMClient:
             self._check_budget(p, price, prompt, system, max_tokens)
         except BudgetExceededError as e:
             log.warning("%s", e)
-            errors.append(e)
+            _skip(errors, p.name, "budget", e)
             return False  # quizá el siguiente proveedor es más barato
         return True
 
@@ -565,12 +653,13 @@ class LLMClient:
         cost = self._cost(p, raw, model)
         self.spent_usd += cost
         self._circuits[p.name].record_success()
-        self.records.append(CallRecord(p.name, model, False, latency, attempt, raw.usage, cost, str(e)))
+        self.records.append(CallRecord(p.name, model, False, latency, attempt, raw.usage, cost, str(e),
+                                       error_type=type(e).__name__, decision="next_provider"))
         log.warning("%s -> paso al siguiente proveedor (costo $%.6f)", e, cost)
 
-    def _stream(self, candidates, prompt, system, max_tokens,
-                temperature) -> Generator[str, None, LLMResponse]:
-        errors: list[LLMError] = []
+    def _stream(self, candidates, prompt, system, max_tokens, temperature,
+                errors: list[LLMError] | None = None) -> Generator[str, None, LLMResponse]:
+        errors = _RequestErrors() if errors is None else errors
         for p in self._providers_to_try(candidates, errors):
             price = self.pricing[p.model]
             if not self._within_budget(p, price, prompt, system, max_tokens, errors):
@@ -595,7 +684,7 @@ class LLMClient:
                     if sent:  # el consumidor ya recibió texto: no se puede cambiar de respuesta
                         e.provider = e.provider or p.name
                         self._record_availability_failure(p, e)
-                        self._record_partial(p, price, prompt, system, sent, attempt, t0, str(e))
+                        self._record_partial(p, price, prompt, system, sent, attempt, t0, str(e), e)
                         raise
                     if self._should_retry(p, e, attempt, t0, errors):
                         continue
@@ -614,7 +703,9 @@ class LLMClient:
         e.provider = e.provider or p.name
         latency = (self._clock() - t0) * 1000 #milisegundos
 
-        self.records.append(CallRecord(p.name, p.model, False, latency, attempt, error=str(e)))
+        rec = CallRecord(p.name, p.model, False, latency, attempt, error=str(e),
+                         error_type=type(e).__name__, status_code=e.status_code, decision="next_provider")
+        self.records.append(rec)
         if isinstance(e, RateLimitError):  # no se reintenta acá: primero se prueba otro proveedor
             self._start_cooldown(p, e)
             log.warning("%s -> queda en espera, paso al siguiente proveedor", e)
@@ -628,7 +719,8 @@ class LLMClient:
         if e.retryable and attempt <= self.max_retries:
             delay = self._backoff(attempt, e)
             log.info("%s -> reintento %d en %.2fs", e, attempt, delay)
-            self._sleep(delay)
+            rec.decision = "retry"
+            self._pause(delay)
             return True
         log.warning("%s -> paso al siguiente proveedor", e)
         errors.append(e)
@@ -657,16 +749,71 @@ class LLMClient:
         return sum(self.pricing[m if m in self.pricing else p.model].cost(u) for m, u in raw.billed)
 
     def _record_partial(self, p, price, prompt, system, sent: list[str], attempt: int,
-                        t0: float, error: str) -> None:
+                        t0: float, error: str, exc: LLMError | None = None) -> None:
         """Un stream cortado no informa tokens, pero se factura: se suma una estimación."""
         latency = (self._clock() - t0) * 1000
         output = len("".join(sent)) // self.CHARS_PER_TOKEN + 1
         usage = Usage(input_tokens=self._estimate_input(prompt, system), output_tokens=output)
         cost = price.cost(usage)
         self.spent_usd += cost
-        self.records.append(CallRecord(p.name, p.model, False, latency, attempt, usage, cost, error))
+        self.records.append(CallRecord(p.name, p.model, False, latency, attempt, usage, cost, error,
+                                       error_type=type(exc).__name__ if exc else "Cancelled",
+                                       status_code=exc.status_code if exc else None))
         message = error if error.startswith("[") else f"[{p.name}] {error}"  # los LLMError ya traen el proveedor
         log.warning("%s (costo estimado $%.6f)", message, cost)
+
+    def _pause(self, seconds: float) -> None:
+        self._slept_s += seconds
+        self._sleep(seconds)
+
+    # -- métricas por request ---------------------------------------------------
+    def _trace_start(self, kind: str) -> _Trace:
+        return _Trace(kind, datetime.now(timezone.utc), self._clock(), len(self.records), self._slept_s,
+                      self._rate_limit_waits,
+                      {n: (c.state, c.opened_at) for n, c in self._circuits.items()})
+
+    def _trace_end(self, trace: _Trace, *, response: LLMResponse | None = None,
+                   error: LLMError | None = None, cancelled: bool = False) -> None:
+        if self.metrics is None:
+            return
+        try:
+            self.metrics(self._metrics_record(trace, response, error, cancelled))
+        except Exception:  # las métricas nunca rompen un request
+            log.exception("no se pudo registrar la métrica del request")
+
+    def _metrics_record(self, trace: _Trace, response: LLMResponse | None, error: LLMError | None,
+                        cancelled: bool) -> dict:
+        attempts = self.records[trace.first_record:]
+        tried = list(dict.fromkeys(r.provider for r in attempts))
+        usage = sum((r.usage for r in attempts), Usage())
+        circuits = {n: {"before": trace.circuits[n][0], "after": c.state}
+                    for n, c in self._circuits.items()}
+        opened = [n for n, c in self._circuits.items()
+                  if c.state == CIRCUIT_OPEN and c.opened_at != trace.circuits[n][1]]
+        skipped = trace.errors.skipped
+        return {
+            "timestamp": trace.started.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "request_id": uuid.uuid4().hex,
+            "kind": trace.kind,
+            "status": "ok" if response is not None else ("cancelled" if cancelled else "error"),
+            "provider": response.provider if response else None,
+            "model": response.model if response else None,
+            # Suma de todos los intentos (los fallidos que se facturaron también cuentan).
+            "tokens": _tokens(usage),
+            "latency_s": round(self._clock() - trace.t0, 3),
+            "cost_usd": round(sum(r.cost_usd for r in attempts), 8),
+            "providers_tried": tried,
+            "fallback": len(tried) > 1 or bool(skipped),
+            "attempts_total": len(attempts),
+            "retries": len(attempts) - len(tried),   # reintentos en el mismo proveedor
+            "rate_limit_waits": self._rate_limit_waits - trace.waits,
+            "waited_s": round(self._slept_s - trace.slept_s, 3),
+            "circuit_opened": opened,
+            "circuits": circuits,
+            "skipped": skipped,
+            "attempts": [r.to_metrics() for r in attempts],
+            "error": None if error is None else {"type": type(error).__name__, "message": str(error)},
+        }
 
     def _backoff(self, attempt: int, err: LLMError) -> float:
         # Errores transitorios que no son 429: si el server manda Retry-After, se respeta (con tope).

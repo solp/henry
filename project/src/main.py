@@ -11,9 +11,25 @@ import logging
 import os
 
 from config.config import DEFAULT_ENV_FILE, load_env_file
-from llm.errors import ConfigError, LLMError
+from llm.errors import AllProvidersFailedError, ConfigError, InvalidJSONResponseError, LLMError
 from llm.client import LLMClient
-from llm.schemas import CATEGORIAS, ClasificacionTicket
+from llm.metrics import DEFAULT_METRICS_FILE, METRICS_FILE_KEY, metrics_from_settings
+from llm.schemas import CATEGORIAS, RespuestaTicket
+
+# Códigos de salida
+EXIT_OK = 0
+EXIT_LLM_ERROR = 1          # proveedores caídos, 429, timeouts, circuito abierto, etc.
+EXIT_CONFIG_ERROR = 2       # configuración inválida: no se llamó a ningún proveedor
+EXIT_INVALID_RESPONSE = 3   # todos los modelos respondieron, pero ninguno con JSON válido
+                            # que cumpla RespuestaTicket
+
+
+def exit_code(e: LLMError) -> int:
+    """3 si TODOS los proveedores fallaron por JSON inválido o fuera del schema; si no, 1."""
+    errors = e.errors if isinstance(e, AllProvidersFailedError) else [e]
+    if errors and all(isinstance(x, InvalidJSONResponseError) for x in errors):
+        return EXIT_INVALID_RESPONSE  # InvalidResponseSchemaError también es InvalidJSONResponseError
+    return EXIT_LLM_ERROR
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -36,13 +52,16 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     # Configuración: el .env como base; las variables exportadas en la shell lo pisan.
     settings = {**load_env_file(args.env), **os.environ}
+    # Cada ejecución deja una línea en data/metrics.jsonl (LLM_METRICS_FILE=off lo desactiva).
+    settings.setdefault(METRICS_FILE_KEY, DEFAULT_METRICS_FILE)
     try:
-        client = LLMClient.from_settings(settings)
+        client = LLMClient.from_settings(
+            settings, metrics=metrics_from_settings(settings[METRICS_FILE_KEY], source="cli"))
     except ConfigError as e:
         print(f"ERROR de configuración: {e}")
-        return 2
+        return EXIT_CONFIG_ERROR
 
-    # Las categorías no vienen de la consola: salen de ClasificacionTicket, y la respuesta
+    # Las categorías no vienen de la consola: salen de RespuestaTicket, y la respuesta
     # se valida contra esa clase.
     variables["categorias"] = list(CATEGORIAS)
 
@@ -56,15 +75,15 @@ def main(argv: list[str] | None = None) -> int:
             r = stream.response
         else:
             r = client.complete(args.prompt, variables=variables, max_tokens=args.max_tokens,
-                                provider=args.provider, response_model=ClasificacionTicket)
+                                provider=args.provider, response_model=RespuestaTicket)
     except LLMError as e:
         print(f"ERROR: {e}")
-        return 1
+        return exit_code(e)
     finally:
         print(json.dumps(client.summary(), indent=2, ensure_ascii=False))
     header = f"--- {r.provider} / {r.model} ({r.latency_ms:.0f} ms, ${r.cost_usd:.6f}) ---"
     print(f"\n{header}" if args.stream else f"\n{header}\n{r.text}")
-    return 0
+    return EXIT_OK
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ Ejecutar:  python -m unittest discover -s project/tests -v
 """
 import contextlib
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -16,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from llm import client as lc  # noqa: E402
 from llm.anthropic_provider import AnthropicProvider  # noqa: E402
 from llm.prompt_template import PromptTemplate  # noqa: E402
-from llm.schemas import CATEGORIAS, ClasificacionTicket  # noqa: E402
+from llm.schemas import CATEGORIAS, MAX_ACTIONS, RespuestaTicket  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 from config.config import (  # noqa: E402
     REQUIRES_SYSTEM_PROMPT_KEY,
@@ -66,7 +67,19 @@ def ok(text='{"respuesta": "hola"}', i=1000, o=500, **usage):
     return lc.RawCompletion(text, lc.Usage(i, o, **usage), "end_turn", model=None, id="resp_1")
 
 
-CATEGORIA_OK = '{"categoria": "billing"}'  # respuesta que cumple ClasificacionTicket
+def respuesta(category="billing", **overrides) -> dict:
+    """Respuesta que cumple RespuestaTicket; `overrides` cambia o agrega campos."""
+    data = {"answer": "Lo revisamos y te avisamos.", "confidence": 0.9, "category": category,
+            "actions": ["Revisar el caso", "Contactar al cliente"]}
+    data.update(overrides)
+    return data
+
+
+def respuesta_json(category="billing", **overrides) -> str:
+    return json.dumps(respuesta(category, **overrides))
+
+
+CATEGORIA_OK = respuesta_json()  # respuesta que cumple RespuestaTicket
 
 
 def make_client(primary, secondary=None, optional=None, **kw):
@@ -1585,13 +1598,13 @@ class SystemPromptCLITests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.prompts = Path(tmp.name)
-        # La CLI siempre completa {categorias} y valida con ClasificacionTicket.
+        # La CLI siempre completa {categorias} y valida con RespuestaTicket.
         (self.prompts / "soporte.md").write_text("Sos soporte. {categorias}", encoding="utf-8")
 
     def settings(self, file_name, required="false"):
         return {SYSTEM_PROMPT_FILE_KEY: file_name, REQUIRES_SYSTEM_PROMPT_KEY: required,
                 "LLM_PRIMARY_PROVIDER": "anthropic", "LLM_SECONDARY_PROVIDER": "openai",
-                "LLM_OPTIONAL_PROVIDER": ""}
+                "LLM_OPTIONAL_PROVIDER": "", "LLM_METRICS_FILE": "off"}  # no escribir en data/
 
     def fake_types(self, script, created):
         def factory(name, model, **kwargs):
@@ -1888,52 +1901,84 @@ class JSONResponseTests(unittest.TestCase):
         self.assertNotIn("output_config", calls[0])
 
 
-class ClasificacionTicketTests(unittest.TestCase):
-    """schemas.ClasificacionTicket: {"categoria": <una de las válidas>} y nada más."""
+class RespuestaTicketTests(unittest.TestCase):
+    """schemas.RespuestaTicket: {answer, confidence, category, actions} y nada más."""
 
-    def test_accepts_every_valid_category(self):
+    def test_accepts_valid_responses(self):
+        for data in (respuesta(), respuesta("other", actions=[]), respuesta("account", confidence=0),
+                     respuesta("technical", confidence=1), respuesta(actions=["a"] * MAX_ACTIONS)):
+            with self.subTest(data=data):
+                r = RespuestaTicket.model_validate(data)
+                self.assertEqual((r.category, r.actions), (data["category"], data["actions"]))
+
+    def test_every_valid_category(self):
         for cat in CATEGORIAS:
             with self.subTest(cat=cat):
-                self.assertEqual(ClasificacionTicket.model_validate({"categoria": cat}).categoria, cat)
+                self.assertEqual(RespuestaTicket.model_validate(respuesta(cat)).category, cat)
 
-    def test_rejects_invalid_payloads(self):
-        for data in ({"categoria": "otra"}, {"categoria": "Billing"}, {"categoria": ""}, {},
-                     {"categoria": None}, {"categoria": 1}, {"category": "billing"},
-                     {"categoria": "billing", "extra": 1}, ["billing"], "billing"):
-            with self.subTest(data=data), self.assertRaises(ValidationError):
-                ClasificacionTicket.model_validate(data)
+    def test_strips_text(self):
+        r = RespuestaTicket.model_validate(respuesta(answer="  hola  ", actions=[" a "]))
+        self.assertEqual((r.answer, r.actions), ("hola", ["a"]))
+
+    def test_rejects_invalid_responses(self):
+        cases = {
+            "categoría fuera de la lista": respuesta("otra"),
+            "categoría con mayúscula": respuesta("Billing"),
+            "categoría vacía": respuesta(""),
+            "answer vacío": respuesta(answer="   "),
+            "answer no texto": respuesta(answer=1),
+            "confidence > 1": respuesta(confidence=1.5),
+            "confidence < 0": respuesta(confidence=-0.1),
+            "confidence texto": respuesta(confidence="0.9"),
+            "confidence bool": respuesta(confidence=True),
+            "confidence null": respuesta(confidence=None),
+            "actions no lista": respuesta(actions="llamar"),
+            "acción vacía": respuesta(actions=["ok", " "]),
+            "acción no texto": respuesta(actions=[1]),
+            "demasiadas acciones": respuesta(actions=["a"] * (MAX_ACTIONS + 1)),
+            "campo de más": respuesta(extra=1),
+            "campo en español": {**{k: v for k, v in respuesta().items() if k != "category"},
+                                 "categoria": "billing"},
+            "lista": [respuesta()],
+        }
+        for field in ("answer", "confidence", "category", "actions"):
+            cases[f"falta {field}"] = {k: v for k, v in respuesta().items() if k != field}
+        for name, data in cases.items():
+            with self.subTest(name), self.assertRaises(ValidationError):
+                RespuestaTicket.model_validate(data)
 
     def test_categorias_come_from_the_class(self):
         self.assertEqual(CATEGORIAS, ("billing", "technical", "account", "other"))
-        schema = ClasificacionTicket.model_json_schema()
-        self.assertEqual(schema["properties"]["categoria"]["enum"], list(CATEGORIAS))
+        schema = RespuestaTicket.model_json_schema()
+        self.assertEqual(schema["properties"]["category"]["enum"], list(CATEGORIAS))
+        self.assertEqual(set(schema["required"]), {"answer", "confidence", "category", "actions"})
         self.assertFalse(schema["additionalProperties"])
 
 
 class ResponseModelTests(unittest.TestCase):
     """complete(response_model=...): un JSON fuera de formato se trata igual que un JSON inválido."""
 
-    Model = ClasificacionTicket
+    Model = RespuestaTicket
 
     def test_data_is_model_instance(self):
-        r = make_client(FakeProvider("a", script=[ok('{"categoria": "billing"}')])).complete(
+        r = make_client(FakeProvider("a", script=[ok(respuesta_json("billing"))])).complete(
             "hi", response_model=self.Model)
         self.assertIsInstance(r.data, self.Model)
-        self.assertEqual(r.data.categoria, "billing")
-        self.assertEqual(r.to_dict()["data"], {"categoria": "billing"})
+        self.assertEqual(r.data.category, "billing")
+        self.assertEqual(r.to_dict()["data"], respuesta())
 
     def test_schema_error_falls_back_without_retrying_and_is_charged(self):
-        a = FakeProvider("a", script=[ok('{"categoria": "otra"}'), ok('{"categoria": "billing"}')])
-        b = FakeProvider("b", script=[ok('{"categoria": "technical"}')])
+        a = FakeProvider("a", script=[ok(respuesta_json("otra")), ok(respuesta_json("billing"))])
+        b = FakeProvider("b", script=[ok(respuesta_json("technical"))])
         c = make_client(a, b)
         r = c.complete("hi", response_model=self.Model)
-        self.assertEqual((r.provider, r.data.categoria, a.calls, b.calls), ("b", "technical", 1, 1))
+        self.assertEqual((r.provider, r.data.category, a.calls, b.calls), ("b", "technical", 1, 1))
         stats = c.summary()["providers"]["a"]
         self.assertEqual((stats["errors"], stats["ok"]), (1, 0))
         self.assertGreater(stats["cost_usd"], 0)
 
     def test_schema_error_everywhere(self):
-        c = make_client(FakeProvider("a", script=[ok('{"categoria": "otra"}')]),
+        c = make_client(FakeProvider("a", script=[ok(respuesta_json("otra"))]),
                         FakeProvider("b", script=[ok("no es json")]))
         with self.assertRaises(lc.AllProvidersFailedError) as cm:
             c.complete("hi", response_model=self.Model)
@@ -1942,22 +1987,22 @@ class ResponseModelTests(unittest.TestCase):
         self.assertIs(type(json_error), lc.InvalidJSONResponseError)
         self.assertIsInstance(schema_error, lc.InvalidJSONResponseError)
         self.assertFalse(schema_error.retryable)
-        self.assertEqual((schema_error.provider, schema_error.text), ("a", '{"categoria": "otra"}'))
-        self.assertEqual(schema_error.errors[0]["loc"], ("categoria",))
-        self.assertIn("categoria", str(schema_error))
+        self.assertEqual((schema_error.provider, schema_error.text), ("a", respuesta_json("otra")))
+        self.assertEqual(schema_error.errors[0]["loc"], ("category",))
+        self.assertIn("category", str(schema_error))
 
     def test_schema_error_does_not_open_circuit(self):
-        a = FakeProvider("a", script=[ok('{"categoria": "x"}')] * 3)
-        b = FakeProvider("b", script=[ok('{"categoria": "billing"}')] * 3)
+        a = FakeProvider("a", script=[ok(respuesta_json("x"))] * 3)
+        b = FakeProvider("b", script=[ok(respuesta_json("billing"))] * 3)
         c = make_client(a, b, circuit_failure_threshold=1)
         for _ in range(3):
             c.complete("hi", response_model=self.Model)
         self.assertEqual((a.calls, c._circuits["a"].state), (3, lc.CIRCUIT_CLOSED))
 
     def test_fenced_json_is_validated(self):
-        r = make_client(FakeProvider("a", script=[ok('```json\n{"categoria": "technical"}\n```')])).complete(
+        r = make_client(FakeProvider("a", script=[ok(f'```json\n{respuesta_json("technical")}\n```')])).complete(
             "hi", response_model=self.Model)
-        self.assertEqual(r.data.categoria, "technical")
+        self.assertEqual(r.data.category, "technical")
 
     def test_without_model_any_json_is_accepted(self):
         r = make_client(FakeProvider("a", script=[ok('{"otra": 1}')])).complete("hi")
@@ -2040,9 +2085,9 @@ class CLITests(unittest.TestCase):
         return code, out.getvalue()
 
     def test_complete_prints_response(self):
-        code, out = self.run_cli(make_client(FakeProvider("a", script=[ok('{"categoria": "billing"}')])))
+        code, out = self.run_cli(make_client(FakeProvider("a", script=[ok(respuesta_json("billing"))])))
         self.assertEqual(code, 0)
-        self.assertIn('{"categoria": "billing"}', out)
+        self.assertIn('"category": "billing"', out)
         self.assertIn("--- a / cheap", out)
         self.assertIn('"spent_usd"', out)
 
@@ -2052,10 +2097,10 @@ class CLITests(unittest.TestCase):
         self.assertEqual(out.count("fragmentado"), 1)
 
     def test_forced_provider(self):
-        a, b = FakeProvider("a"), FakeProvider("b", script=[ok('{"categoria": "other"}')])
+        a, b = FakeProvider("a"), FakeProvider("b", script=[ok(respuesta_json("other"))])
         code, out = self.run_cli(make_client(a, b), "--provider", "b")
         self.assertEqual((code, a.calls), (0, 0))
-        self.assertIn('{"categoria": "other"}', out)
+        self.assertIn('"category": "other"', out)
 
     def test_llm_error_returns_1(self):
         c = make_client(FakeProvider("a", script=[lc.AuthError("x")]),
@@ -2066,24 +2111,48 @@ class CLITests(unittest.TestCase):
         self.assertIn('"spent_usd"', out)  # las métricas se muestran igual
 
     def test_template_with_categorias_validates_response(self):
-        a = FakeProvider("a", script=[ok('{"categoria": "otra"}')])
-        b = FakeProvider("b", script=[ok('{"categoria": "technical"}')])
+        a = FakeProvider("a", script=[ok(respuesta_json("otra"))])
+        b = FakeProvider("b", script=[ok(respuesta_json("technical"))])
         c = make_client(a, b, system_prompt="Categorias validas: {categorias}. Responde en JSON.")
         code, out = self.run_cli(c)
         self.assertEqual((code, a.calls, b.calls), (0, 1, 1))
         self.assertIn("--- b / ", out)
         self.assertEqual(b.systems[-1], "Categorias validas: " + ", ".join(CATEGORIAS) + ". Responde en JSON.")
 
-    def test_template_with_categorias_invalid_everywhere_returns_1(self):
+    def test_invalid_schema_everywhere_returns_3(self):
         c = make_client(FakeProvider("a", script=[ok('{"respuesta": "x"}')]),
-                        FakeProvider("b", script=[ok('{"categoria": "Billing"}')]),
+                        FakeProvider("b", script=[ok(respuesta_json("Billing"))]),
                         system_prompt="Categorias: {categorias}")
         code, out = self.run_cli(c)
-        self.assertEqual(code, 1)
-        self.assertIn("ClasificacionTicket", out)
+        self.assertEqual(code, 3)
+        self.assertIn("RespuestaTicket", out)
+        self.assertIn('"spent_usd"', out)  # las métricas se muestran igual
+
+    def test_invalid_json_and_schema_mixed_returns_3(self):
+        c = make_client(FakeProvider("a", script=[ok("no es json")]),
+                        FakeProvider("b", script=[ok(respuesta_json("otra"))]))
+        self.assertEqual(self.run_cli(c)[0], 3)
+
+    def test_invalid_schema_and_other_error_returns_1(self):
+        c = make_client(FakeProvider("a", script=[ok(respuesta_json("otra"))]),
+                        FakeProvider("b", script=[lc.AuthError("key")]))
+        self.assertEqual(self.run_cli(c)[0], 1)
+
+    def test_invalid_schema_with_forced_provider_returns_3(self):
+        c = make_client(FakeProvider("a", script=[ok(respuesta_json("otra"))]), FakeProvider("b"))
+        self.assertEqual(self.run_cli(c, "--provider", "a")[0], 3)
+
+    def test_exit_code_function(self):
+        import main as cli
+        schema = lc.InvalidResponseSchemaError("x")
+        self.assertEqual(cli.exit_code(lc.AllProvidersFailedError([schema, lc.InvalidJSONResponseError("y")])), 3)
+        self.assertEqual(cli.exit_code(schema), 3)
+        self.assertEqual(cli.exit_code(lc.AllProvidersFailedError([schema, lc.RateLimitError("429")])), 1)
+        self.assertEqual(cli.exit_code(lc.AllProvidersFailedError([])), 1)
+        self.assertEqual(cli.exit_code(lc.CircuitOpenError("abierto")), 1)
 
     def test_categorias_from_console_are_ignored(self):
-        a = FakeProvider("a", script=[ok('{"categoria": "billing"}')])
+        a = FakeProvider("a", script=[ok(respuesta_json("billing"))])
         c = make_client(a, system_prompt="Categorias: {categorias}")
         code, _ = self.run_cli(c, "--var", "categorias=otra")
         self.assertEqual(code, 0)
@@ -2091,7 +2160,7 @@ class CLITests(unittest.TestCase):
 
     def test_response_is_always_validated(self):
         c = make_client(FakeProvider("a", script=[ok('{"libre": 1}')]),
-                        FakeProvider("b", script=[ok('{"categoria": "account"}')]))
+                        FakeProvider("b", script=[ok(respuesta_json("account"))]))
         code, out = self.run_cli(c)
         self.assertEqual(code, 0)
         self.assertIn("--- b / ", out)

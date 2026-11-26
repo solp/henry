@@ -29,11 +29,18 @@ project/
 │       ├── circuit_breaker.py     CircuitBreaker por proveedor (5xx, timeouts y red)
 │       ├── openai_provider.py     OpenAIProvider
 │       ├── anthropic_provider.py  AnthropicProvider
+│       ├── metrics.py             JsonlMetricsWriter: escribe data/metrics.jsonl
 │       ├── prompt_template.py     PromptTemplate: valida el template y arma el system final
-│       ├── schemas.py             modelos pydantic de la respuesta (ClasificacionTicket)
+│       ├── schemas.py             modelos pydantic de la respuesta (RespuestaTicket)
 │       └── prompts/               templates de sistema versionados (LLM_SYSTEM_PROMPT_FILE)
+├── evals/
+│   ├── dataset.jsonl              tickets etiquetados (categoría + referencia de answer y actions)
+│   └── runner.py                  corre el eval con modelos reales y muestra los scores
+├── data/
+│   └── metrics.jsonl              una línea por request (se genera solo, no se sube a git)
 └── tests/
-    └── test_llm_conector.py
+    ├── test_llm_conector.py
+    └── test_evals.py              tests del runner, con proveedores falsos
 ```
 
 ## Instalación
@@ -55,11 +62,32 @@ python3 project/src/main.py "Resumí esto en 3 líneas: ..." --max-tokens 300
 python3 project/src/main.py "hola" --provider openai          # forzar un proveedor (sin fallback)
 python3 project/src/main.py "Contame un cuento" --stream      # mostrar el texto a medida que llega
 python3 project/src/main.py "Me cobraron dos veces" --var empresa=TicketFlow \
-  --var prioridad=alta     # variables del template (las categorías salen de ClasificacionTicket)
+  --var prioridad=alta     # variables del template (las categorías salen de RespuestaTicket)
 python3 project/src/main.py "hola" --env otra/ruta/.env       # usar otro archivo de configuración
 ```
 
 Imprime las métricas (`summary()`) y la respuesta con proveedor, modelo, latencia y costo.
+
+**Códigos de salida** (`echo $?` después de correrla):
+
+| Código | Cuándo |
+|---|---|
+| `0` | Respuesta válida |
+| `1` | Otros errores del LLM: proveedores caídos, 429, timeouts, circuito abierto, API key inválida… |
+| `2` | Configuración inválida: no se llamó a ningún proveedor |
+| `3` | **Todos** los modelos respondieron, pero ninguno con JSON válido que cumpla `RespuestaTicket` |
+
+El `3` solo aparece si fallaron todos por formato (JSON inválido o fuera del schema). Si uno falló por formato y otro, por ejemplo, por un 429, sale con `1`: ahí conviene reintentar más tarde, mientras que con `3` hay que revisar el prompt.
+
+```bash
+python3 project/src/main.py "$TICKET" --var empresa=ACME --var prioridad=alta
+case $? in
+  0) echo "clasificado" ;;
+  3) echo "el modelo no respetó el formato: revisar el prompt" ;;
+  2) echo "configuración inválida" ;;
+  *) echo "proveedores con problemas: reintentar más tarde" ;;
+esac
+```
 
 ### Desde Python
 
@@ -115,15 +143,16 @@ client = LLMClient.from_settings({
 El system es un **template versionado** en `src/llm/prompts/`. La versión se elige por configuración, y sus variables se reciben en cada llamada:
 
 ```python
-# src/llm/prompts/system_v3.py
-TEMPLATE = """Eres un agente de soporte de {empresa}.
-Categorias validas: {categorias},
+# src/llm/prompts/system_v4.py (resumido)
+TEMPLATE = """Role: Eres un agente de soporte de {empresa}
+Context: Categorias validas: {categorias}
 Prioridad del cliente: {prioridad}
+Salida: solo un JSON con exactamente estos campos: "answer", "confidence", "category", "actions"
 """
 ```
 
 ```bash
-LLM_SYSTEM_PROMPT_FILE=system_v3.py   # lee src/llm/prompts/system_v3.py
+LLM_SYSTEM_PROMPT_FILE=system_v4.py   # lee src/llm/prompts/system_v4.py
 ```
 
 ```python
@@ -131,10 +160,10 @@ resp = client.complete(
     "Me cobraron dos veces este mes",     # mensaje del usuario (el ticket)
     variables={
         "empresa": "TicketFlow",
-        "categorias": CATEGORIAS,         # de llm.schemas: las mismas que valida ClasificacionTicket
+        "categorias": CATEGORIAS,         # de llm.schemas: las mismas que valida RespuestaTicket
         "prioridad": "alta",
     },
-    response_model=ClasificacionTicket,
+    response_model=RespuestaTicket,
 )
 ```
 
@@ -175,7 +204,7 @@ print(client.system_prompt_variables)        # variables que hay que pasar en ca
 
 ```python
 resp = client.complete("Me cobraron dos veces", variables={...})
-print(resp.data["categoria"])
+print(resp.data["category"])
 ```
 
 | Proveedor | Cómo se pide el JSON |
@@ -183,7 +212,7 @@ print(resp.data["categoria"])
 | OpenAI / Groq | `response_format={"type": "json_object"}` |
 | Anthropic | Por el prompt de sistema: su API no tiene un modo JSON libre, solo con un esquema de campos fijo |
 
-- **El prompt tiene que pedir JSON.** OpenAI rechaza `json_object` si los mensajes no mencionan "JSON", y Anthropic solo responde JSON si el prompt se lo pide. `system_v3.py` ya lo hace, `default.md` no.
+- **El prompt tiene que pedir JSON.** OpenAI rechaza `json_object` si los mensajes no mencionan "JSON", y Anthropic solo responde JSON si el prompt se lo pide. `system_v3.py` y `system_v4.py` ya lo hacen, `default.md` no.
 - **Si la respuesta no es JSON válido,** se lanza `InvalidJSONResponseError` y se pasa al siguiente proveedor. Esa llamada se cobra igual y no cuenta como falla para el circuit breaker, porque el proveedor respondió.
 - Se acepta el JSON envuelto en un bloque ` ```json ... ``` `, que algunos modelos agregan.
 - `stream()` no pide ni valida JSON: entrega texto libre y `response.data` queda en `None`.
@@ -192,35 +221,55 @@ print(resp.data["categoria"])
 
 La respuesta esperada se declara como una clase de pydantic, con sus restricciones, en `src/llm/schemas.py`:
 
+```json
+{"answer": "Revisamos tu pago y te avisamos en 24 horas.",
+ "confidence": 0.9,
+ "category": "billing",
+ "actions": ["Verificar el estado del pago", "Contactar al cliente con el resultado"]}
+```
+
 ```python
 Categoria = Literal["billing", "technical", "account", "other"]
 CATEGORIAS = get_args(Categoria)   # ("billing", "technical", "account", "other")
+Texto = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
-class ClasificacionTicket(BaseModel):
+class RespuestaTicket(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    categoria: Categoria = Field(description="categoría del ticket; distingue mayúsculas")
+    answer: Texto = Field(max_length=4000)        # respuesta para el usuario
+    confidence: float = Field(ge=0, le=1)          # confianza en la categoría
+    category: Categoria                            # una de las categorías válidas
+    actions: list[Texto] = Field(max_length=10)    # acciones sugeridas para el agente humano
 ```
 
 Se pasa como `response_model`: además de ser JSON, la respuesta tiene que cumplir la clase, y `resp.data` es una instancia de ella:
 
 ```python
-from llm.schemas import CATEGORIAS, ClasificacionTicket
+from llm.schemas import CATEGORIAS, RespuestaTicket
 
 resp = client.complete("Me cobraron dos veces",
                        variables={"empresa": "ACME", "categorias": CATEGORIAS, "prioridad": "alta"},
-                       response_model=ClasificacionTicket)
-print(resp.data.categoria)   # "billing", ya validado
+                       response_model=RespuestaTicket)
+print(resp.data.category)     # "billing"
+print(resp.data.confidence)   # 0.9
+for accion in resp.data.actions:
+    print("-", accion)
 ```
 
 - **Las categorías se declaran una sola vez,** en el `Literal`. `CATEGORIAS` sale de ese mismo tipo y es lo que se le pasa al template, así lo que se le pide al modelo y lo que se valida no pueden quedar distintos. Para agregar una categoría, se agrega al `Literal`.
 - **Qué se rechaza:**
-  - `Literal`: una categoría fuera de la lista (distingue mayúsculas: `"Billing"` no vale) o vacía.
-  - `strict=True`: un valor que no sea texto (`1`, `null`), sin convertirlo.
-  - Campo obligatorio: que falte `categoria` (por ejemplo, si viene `"category"`).
-  - `extra="forbid"`: cualquier campo de más.
+
+  | Campo | Se rechaza |
+  |---|---|
+  | `answer` | vacío o solo espacios, no texto, más de 4000 caracteres |
+  | `confidence` | menor que 0 o mayor que 1, texto (`"0.9"`), `true`, `null`. Un entero como `1` sí vale |
+  | `category` | fuera de la lista, con otra mayúscula (`"Billing"`), vacía |
+  | `actions` | que no sea lista, con una acción vacía o que no sea texto, más de 10 acciones. La lista vacía sí vale |
+  | cualquiera | que falte (los cuatro son obligatorios), o que venga un campo de más (`extra="forbid"`) |
+
+- Los textos se guardan sin espacios al principio ni al final.
 - **Si no cumple,** se lanza `InvalidResponseSchemaError`, que es un `InvalidJSONResponseError`, y se trata igual: **no se reintenta en el mismo proveedor**, se pasa al siguiente, se cobra y no cuenta para el circuit breaker. `.errors` tiene el detalle de pydantic y `.text` la respuesta.
-- **En la CLI se aplica siempre:** completa `{categorias}` con `CATEGORIAS` y valida con `ClasificacionTicket`. Las categorías no se reciben desde la consola: un `--var categorias=...` se reemplaza. Por eso el template configurado tiene que usar `{categorias}` (como `system_v3.py`); con uno que no la use, como `default.md`, la llamada falla con `PromptVariablesError`.
+- **En la CLI se aplica siempre:** completa `{categorias}` con `CATEGORIAS` y valida con `RespuestaTicket`. Las categorías no se reciben desde la consola: un `--var categorias=...` se reemplaza. Por eso el template configurado tiene que usar `{categorias}` (como `system_v4.py`); con uno que no la use, como `default.md`, la llamada falla con `PromptVariablesError`.
 - Para otro formato de respuesta, se declara otra clase en `schemas.py` y se pasa como `response_model`.
 
 ### Mensaje completo o de a fragmentos
@@ -660,6 +709,103 @@ python3 project/src/main.py "hola" --provider mistral --max-tokens 50
 ```
 
 ---
+
+## Métricas por request (`data/metrics.jsonl`)
+
+Cada `complete()` o `stream()` agrega **una línea JSON** a `data/metrics.jsonl`, haya salido bien o mal. La CLI y el eval lo hacen siempre; `LLM_METRICS_FILE` cambia el archivo (relativo a `project/`) y `LLM_METRICS_FILE=off` lo desactiva. La carpeta `data/` está en `.gitignore`.
+
+Ejemplo (formateado; en el archivo es una sola línea): Anthropic devuelve 500 tres veces, se abre su circuito y OpenAI responde fuera de formato.
+
+```json
+{"timestamp": "2026-11-26T00:55:15.766Z", "source": "cli", "request_id": "248bf7b1...",
+ "kind": "complete", "status": "error", "provider": null, "model": null,
+ "tokens": {"prompt": 10, "completion": 2, "total": 12}, "latency_s": 0.936, "cost_usd": 1.35e-06,
+ "providers_tried": ["anthropic", "openai"], "fallback": true, "attempts_total": 4, "retries": 2,
+ "rate_limit_waits": 0, "waited_s": 0.133,
+ "circuit_opened": ["anthropic"],
+ "circuits": {"anthropic": {"before": "closed", "after": "open"}, "openai": {"before": "closed", "after": "closed"}},
+ "skipped": [],
+ "attempts": [
+   {"provider": "anthropic", "attempt": 1, "ok": false, "error_type": "ProviderUnavailableError", "status_code": 500, "decision": "retry", ...},
+   {"provider": "anthropic", "attempt": 2, "ok": false, "error_type": "ProviderUnavailableError", "status_code": 500, "decision": "retry", ...},
+   {"provider": "anthropic", "attempt": 3, "ok": false, "error_type": "ProviderUnavailableError", "status_code": 500, "decision": "next_provider", ...},
+   {"provider": "openai", "attempt": 1, "ok": false, "error_type": "InvalidResponseSchemaError", "decision": "next_provider",
+    "latency_s": 0.173, "tokens": {"prompt": 10, "completion": 2, "total": 12}, "cost_usd": 1.35e-06, ...}],
+ "error": {"type": "AllProvidersFailedError", "message": "..."}}
+```
+
+| Campo | Qué es |
+|---|---|
+| `timestamp` | Inicio del request, en UTC (ISO 8601) |
+| `source` | Quién lo hizo: `cli`, `eval` o `eval-judge` |
+| `kind` / `status` | `complete` o `stream`; `ok`, `error` o `cancelled` (stream cortado por el consumidor) |
+| `provider` / `model` | Quién respondió; `null` si falló |
+| `tokens` | `prompt` (incluye caché), `completion` (incluye razonamiento) y `total`, **sumando todos los intentos** que se facturaron |
+| `latency_s` | Duración total del request en segundos, incluidas las esperas |
+| `cost_usd` | Costo estimado a precio de lista, sumando todos los intentos (también los fallidos que se cobran, como un JSON inválido o un stream cortado) |
+| `providers_tried` | Proveedores a los que se les hizo al menos un intento, en orden |
+| `fallback` | `true` si intervino más de un proveedor o se salteó alguno |
+| `attempts_total` / `retries` | Intentos HTTP en total, y cuántos fueron reintentos en el mismo proveedor |
+| `rate_limit_waits` / `waited_s` | Esperas por 429 con todos los proveedores limitados, y segundos esperados en total (backoff incluido) |
+| `circuit_opened` | Proveedores cuyo circuito se abrió durante este request |
+| `circuits` | Estado de cada circuito antes y después |
+| `skipped` | Proveedores salteados sin intento HTTP, con el motivo: `circuit_open`, `rate_limited` o `budget` |
+| `attempts` | Un elemento por intento: proveedor, modelo, número de intento, `ok`, `error_type`, `status_code`, `error`, `decision` (`retry` o `next_provider`), latencia, tokens y costo |
+| `error` | Error final, si falló |
+
+Para analizarlo, cada línea se lee con `json.loads`. Por ejemplo, con pandas: `pd.read_json("data/metrics.jsonl", lines=True)`.
+
+## Evals: calidad del prompt y el modelo
+
+Los tests verifican que el **código** funcione, con proveedores falsos. El eval mide qué tan bien **responde el modelo** con el prompt actual, con llamadas reales.
+
+```bash
+cd project
+python3 evals/runner.py                     # los 36 casos, prompt system_v4.py
+python3 evals/runner.py --limit 5           # prueba rápida
+python3 evals/runner.py --prompt system_v3.py --out evals/results/v3.json
+python3 evals/runner.py --no-judge          # solo category, sin juez
+```
+
+Usa Groq en el plan gratis: `openai/gpt-oss-20b` responde los tickets y `openai/gpt-oss-120b` hace de juez. Se cambian con `--model` y `--judge-model`. Necesita la API key de Groq en `OPENAI_API_KEY` o `GROQ_API_KEY`. El costo que imprime es a precio de lista: en el plan gratis no se cobra. Si Groq responde 429 por los límites por minuto, el runner espera y reintenta; `--pause 2` espacia los casos.
+
+**Dataset** (`evals/dataset.jsonl`): un JSON por línea, con la etiqueta puesta por una persona.
+
+```json
+{"id": "b02", "consulta": "quisiera saber porque no recibo mi dinero...", "prioridad": "alta",
+ "category": "billing",
+ "expected_answer": "Explica que se va a revisar el estado del reembolso y le avisarán...",
+ "expected_actions": ["Buscar la solicitud de reembolso", "Verificar su estado con el procesador de pagos", "..."]}
+```
+
+Son 36 casos: 8 claros por categoría y 4 ambiguos (`x01`–`x04`, por ejemplo un problema de acceso que menciona una factura). El runner valida el dataset antes de empezar: al menos 30 casos, ids únicos, categorías válidas y todas presentes.
+
+**Qué mide:**
+
+| Columna | Cómo se calcula |
+|---|---|
+| Category | Accuracy: la `category` del modelo es igual a la etiquetada |
+| Answer | Un juez (otro modelo, con `src/llm/prompts/eval_judge_v1.py`) decide si la respuesta es correcta, comparándola con `expected_answer`: responde lo pedido, en el mismo idioma, sin prometer plazos ni montos |
+| Actions | El juez decide si las acciones son concretas, pertinentes y cubren lo principal de `expected_actions` |
+| Completo | Los tres correctos a la vez |
+
+- **Por categoría** se agrupa por la categoría *etiquetada*: de los tickets que son `billing`, cuántos acertó.
+- Si el modelo no devuelve una respuesta válida, el caso cuenta como fallo en las tres columnas.
+- Si el que falla es el juez, ese caso queda fuera de Answer y Actions, y el reporte lo avisa.
+- Al final lista los fallos con el motivo que dio el juez, y con `--out` guarda todo en JSON para comparar corridas.
+
+```text
+             Casos  Category    Answer   Actions  Completo
+──────────────────────────────────────────────────────────
+billing          9    100.0%     88.9%     77.8%     66.7%
+...
+Global          36     91.7%     86.1%     80.6%     72.2%
+
+Fallos:
+  b03   actions: No incluye la verificación de los datos fiscales...
+```
+
+El juez es un modelo, así que también se equivoca y puede variar entre corridas: sirve para comparar versiones de prompt, no como verdad absoluta. Conviene leer los motivos de los fallos.
 
 ## Tests
 
