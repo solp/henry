@@ -34,7 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError  # noqa: E402
 from config.config import DEFAULT_ENV_FILE, load_env_file  # noqa: E402
 from llm.client import LLMClient  # noqa: E402
 from llm.errors import InvalidJSONResponseError, LLMError  # noqa: E402
-from llm.metrics import DEFAULT_METRICS_FILE, METRICS_FILE_KEY, metrics_from_settings  # noqa: E402
+from llm.metrics import DEFAULT_METRICS_FILE, METRICS_FILE_KEY  # noqa: E402
 from llm.provider import PROVIDER_ANTHROPIC, PROVIDER_OPENAI  # noqa: E402
 from llm.schemas import CATEGORIAS, Categoria, RespuestaTicket, Texto  # noqa: E402
 
@@ -236,9 +236,9 @@ def build_client(settings: dict, prompt_file: str, model: str, source: str = "ev
             "LLM_SECONDARY_PROVIDER": PROVIDER_ANTHROPIC, "LLM_OPTIONAL_PROVIDER": ""}
     conf.pop("OPENAI_BASE_URL", None)  # siempre Groq
     # Cada llamada queda en data/metrics.jsonl, marcada como "eval" o "eval-judge".
-    metrics = metrics_from_settings(settings.get(METRICS_FILE_KEY, DEFAULT_METRICS_FILE), source=source)
-    return LLMClient.from_settings(conf, max_retries=6, backoff_max_s=90.0,
-                                   max_cost_per_request_usd=None, budget_usd=None, metrics=metrics)
+    conf.setdefault(METRICS_FILE_KEY, DEFAULT_METRICS_FILE)
+    return LLMClient.from_settings(conf, source=source, max_retries=6, backoff_max_s=90.0,
+                                   max_cost_per_request_usd=None, budget_usd=None)
 
 
 def main(argv: list[str] | None = None) -> int:

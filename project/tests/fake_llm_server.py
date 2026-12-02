@@ -259,7 +259,7 @@ def main() -> None:
     print(f"Servidor falso en {server.url}. Usalo con:\n"
           f"  ANTHROPIC_BASE_URL={server.url} ANTHROPIC_API_KEY=test \\\n"
           f"  OPENAI_BASE_URL={server.url}/v1 OPENAI_API_KEY=test \\\n"
-          f"  python3 src/main.py \"hola\"\nCtrl+C para terminar.", flush=True)
+          f"  python3 src/main.py \"hola\" --var prioridad=alta\nCtrl+C para terminar.", flush=True)
     try:
         while True:
             time.sleep(3600)

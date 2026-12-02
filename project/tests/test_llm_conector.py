@@ -1598,8 +1598,9 @@ class SystemPromptCLITests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.prompts = Path(tmp.name)
-        # La CLI siempre completa {categorias} y valida con RespuestaTicket.
-        (self.prompts / "soporte.md").write_text("Sos soporte. {categorias}", encoding="utf-8")
+        # La CLI siempre envía empresa, categorias y prioridad, y valida con RespuestaTicket.
+        (self.prompts / "soporte.md").write_text("Sos soporte. {empresa} {prioridad} {categorias}",
+                                                 encoding="utf-8")
 
     def settings(self, file_name, required="false"):
         return {SYSTEM_PROMPT_FILE_KEY: file_name, REQUIRES_SYSTEM_PROMPT_KEY: required,
@@ -1620,10 +1621,10 @@ class SystemPromptCLITests(unittest.TestCase):
                 mock.patch.dict("os.environ", self.settings(file_name, required)), \
                 mock.patch("llm.client.provider_types", return_value=self.fake_types(script, created)), \
                 mock.patch.object(cli.logging, "basicConfig"), contextlib.redirect_stdout(out):
-            code = cli.main(["pregunta", "--env", "/no/existe/.env", *args])
+            code = cli.main(["pregunta", "--env-file", "/no/existe/.env", "--var", "prioridad=alta", *args])
         return code, out.getvalue(), created.get("anthropic")
 
-    SYSTEM = "Sos soporte. " + ", ".join(CATEGORIAS)
+    SYSTEM = "Sos soporte. EMPRESA_SOL alta " + ", ".join(CATEGORIAS)
 
     def test_complete_uses_configured_file(self):
         code, _, a = self.run_cli("soporte.md", [ok(CATEGORIA_OK)])
@@ -1660,10 +1661,10 @@ class SystemPromptCLITests(unittest.TestCase):
         self.assertEqual((code, a.system), (0, "Soporte de Acme, a=b. " + ", ".join(CATEGORIAS)))
 
     def test_missing_var_returns_1_without_calling(self):
-        (self.prompts / "v.py").write_text('TEMPLATE = "Soporte de {empresa}. {categorias}"', encoding="utf-8")
+        (self.prompts / "v.py").write_text('TEMPLATE = "{empresa} {prioridad} {categorias} {idioma}"', encoding="utf-8")
         code, out, a = self.run_cli("v.py", [ok()])
         self.assertEqual((code, a.calls), (1, 0))
-        self.assertIn("empresa", out)
+        self.assertIn("idioma", out)
 
     def test_invalid_var_format_exits_2(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
@@ -2081,8 +2082,31 @@ class CLITests(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(cli.LLMClient, "from_settings", return_value=client), \
                 mock.patch.object(cli.logging, "basicConfig"), contextlib.redirect_stdout(out):
-            code = cli.main(["pregunta", "--env", "/no/existe/.env", *args])
+            code = cli.main(["pregunta", "--env-file", "/no/existe/.env", "--var", "prioridad=alta", *args])
         return code, out.getvalue()
+
+    TEMPLATE = "{empresa} | {prioridad} | {categorias}"
+
+    def test_default_empresa_and_categorias_from_schema(self):
+        a = FakeProvider("a", script=[ok(CATEGORIA_OK)])
+        self.assertEqual(self.run_cli(make_client(a, system_prompt=self.TEMPLATE))[0], 0)
+        self.assertEqual(a.systems[-1], "EMPRESA_SOL | alta | " + ", ".join(CATEGORIAS))
+
+    def test_empresa_can_be_overridden(self):
+        a = FakeProvider("a", script=[ok(CATEGORIA_OK)])
+        self.run_cli(make_client(a, system_prompt=self.TEMPLATE), "--var", "empresa=Otra")
+        self.assertTrue(a.systems[-1].startswith("Otra | alta | "))
+
+    def test_prioridad_is_required(self):
+        import main as cli
+        for args in ([], ["--var", "empresa=Otra"], ["--var", "prioridad="], ["--var", "prioridad=  "]):
+            err = io.StringIO()
+            with self.subTest(args=args), mock.patch.object(cli.LLMClient, "from_settings") as fs, \
+                    contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                cli.main(["pregunta", "--env-file", "/no/existe/.env", *args])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("prioridad", err.getvalue())
+            fs.assert_not_called()
 
     def test_complete_prints_response(self):
         code, out = self.run_cli(make_client(FakeProvider("a", script=[ok(respuesta_json("billing"))])))
@@ -2113,16 +2137,16 @@ class CLITests(unittest.TestCase):
     def test_template_with_categorias_validates_response(self):
         a = FakeProvider("a", script=[ok(respuesta_json("otra"))])
         b = FakeProvider("b", script=[ok(respuesta_json("technical"))])
-        c = make_client(a, b, system_prompt="Categorias validas: {categorias}. Responde en JSON.")
+        c = make_client(a, b, system_prompt=self.TEMPLATE)
         code, out = self.run_cli(c)
         self.assertEqual((code, a.calls, b.calls), (0, 1, 1))
         self.assertIn("--- b / ", out)
-        self.assertEqual(b.systems[-1], "Categorias validas: " + ", ".join(CATEGORIAS) + ". Responde en JSON.")
+        self.assertEqual(b.systems[-1], "EMPRESA_SOL | alta | " + ", ".join(CATEGORIAS))
 
     def test_invalid_schema_everywhere_returns_3(self):
         c = make_client(FakeProvider("a", script=[ok('{"respuesta": "x"}')]),
                         FakeProvider("b", script=[ok(respuesta_json("Billing"))]),
-                        system_prompt="Categorias: {categorias}")
+                        system_prompt=self.TEMPLATE)
         code, out = self.run_cli(c)
         self.assertEqual(code, 3)
         self.assertIn("RespuestaTicket", out)
@@ -2153,10 +2177,10 @@ class CLITests(unittest.TestCase):
 
     def test_categorias_from_console_are_ignored(self):
         a = FakeProvider("a", script=[ok(respuesta_json("billing"))])
-        c = make_client(a, system_prompt="Categorias: {categorias}")
+        c = make_client(a, system_prompt=self.TEMPLATE)
         code, _ = self.run_cli(c, "--var", "categorias=otra")
         self.assertEqual(code, 0)
-        self.assertEqual(a.systems[-1], "Categorias: " + ", ".join(CATEGORIAS))
+        self.assertEqual(a.systems[-1], "EMPRESA_SOL | alta | " + ", ".join(CATEGORIAS))
 
     def test_response_is_always_validated(self):
         c = make_client(FakeProvider("a", script=[ok('{"libre": 1}')]),
@@ -2183,7 +2207,7 @@ class CLITests(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(cli.LLMClient, "from_settings", side_effect=lc.ConfigError("mal")), \
                 mock.patch.object(cli.logging, "basicConfig"), contextlib.redirect_stdout(out):
-            code = cli.main(["pregunta", "--env", "/no/existe/.env"])
+            code = cli.main(["pregunta", "--env-file", "/no/existe/.env", "--var", "prioridad=alta"])
         self.assertEqual(code, 2)
         self.assertIn("ERROR de configuración", out.getvalue())
 

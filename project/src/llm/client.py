@@ -95,6 +95,7 @@ from .provider import (  # noqa: F401  (re-exportados)
 
 log = logging.getLogger("llm")
 
+DEFAULT_MAX_TOKENS=1024
 
 # ---------------------------------------------------------------------------
 # Tipos de datos
@@ -323,7 +324,7 @@ class LLMClient:
         self._cooldown_until: dict[str, float] = {}
         self._rate_limit_strikes: dict[str, int] = {}
         # Un circuit breaker por proveedor, para 5xx, timeouts y errores de red.
-        # TODO(redis): guardar en Redis el estado de los circuitos y las esperas por 429,
+        # NTH(redis): guardar en Redis el estado de los circuitos y las esperas por 429,
         # para compartirlo entre procesos y conservarlo al reiniciar la aplicación.
         self._circuits = {p.name: CircuitBreaker(circuit_failure_threshold, circuit_open_s,
                                                  circuit_half_open_successes, circuit_max_opens)
@@ -331,9 +332,10 @@ class LLMClient:
 
     # -- construcción desde configuración ------------------------------------
     @classmethod
-    def from_settings(cls, env: Mapping[str, str], **overrides) -> "LLMClient":
+    def from_settings(cls, env: Mapping[str, str], *, source: str | None = None, **overrides) -> "LLMClient":
         """Arma el cliente a partir de un dict CLAVE -> valor (ver .env.example).
 
+        `source` identifica en las métricas quién hace los requests ("cli", "eval"...).
         `overrides` permite pasar argumentos extra al constructor (p. ej. `sleep` en tests).
         El prompt de sistema siempre sale de prompts/: `overrides` no puede reemplazarlo.
         """
@@ -371,6 +373,7 @@ class LLMClient:
 
             options = {}
             api_key = get(f"{P}_API_KEY")
+
             if ptype == PROVIDER_ANTHROPIC:
                 options["server_fallbacks"] = get(f"{P}_SERVER_FALLBACKS", True, as_bool)
                 if effort := get(f"{P}_EFFORT"):
@@ -388,7 +391,7 @@ class LLMClient:
 
         primary = build_provider(get("LLM_PRIMARY_PROVIDER", PROVIDER_ANTHROPIC))
         secondary = build_provider(get("LLM_SECONDARY_PROVIDER", PROVIDER_OPENAI))
-        optional_name = get("LLM_OPTIONAL_PROVIDER")
+        optional_name = get("LLM_OPTIONAL_PROVIDER") ## no disponible aun un tercero, si fuese necesario agregar gemini
         optional = build_provider(optional_name) if optional_name else None
 
         client_kwargs = dict(
@@ -403,7 +406,7 @@ class LLMClient:
             circuit_open_s=get("LLM_CB_OPEN_S", 30.0, float),
             circuit_half_open_successes=get("LLM_CB_HALF_OPEN_SUCCESSES", 2, int),
             circuit_max_opens=get("LLM_CB_MAX_OPENS", 5, int),
-            metrics=metrics_from_settings(get(METRICS_FILE_KEY)),
+            metrics=metrics_from_settings(get(METRICS_FILE_KEY), source),
         )
         client_kwargs.update(overrides)
         client_kwargs["system_prompt"] = system_prompt
@@ -424,7 +427,7 @@ class LLMClient:
         # Sin template (system opcional) no hay nada que completar.
         return self._system_template.render(variables) if self._system_template else None
 
-    #TODO: idempotencia por id y el cliente deberia validar su payload
+    #NTH: idempotencia por id
     def complete(self, prompt: str, *, variables: Mapping[str, Any] | None = None,
                  max_tokens: int = 1024, temperature: float | None = None,
                  provider: str | None = None,

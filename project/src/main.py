@@ -1,6 +1,6 @@
 """CLI del conector LLM.
 
-    python project/src/main.py "tu pregunta" [--provider openai] [--env ruta/.env]
+    python project/src/main.py "tu pregunta" [--provider openai] [--env-file ruta/.env]
 """
 
 from __future__ import annotations
@@ -13,7 +13,8 @@ import os
 from config.config import DEFAULT_ENV_FILE, load_env_file
 from llm.errors import AllProvidersFailedError, ConfigError, InvalidJSONResponseError, LLMError
 from llm.client import LLMClient
-from llm.metrics import DEFAULT_METRICS_FILE, METRICS_FILE_KEY, metrics_from_settings
+from llm.client import DEFAULT_MAX_TOKENS
+from llm.metrics import DEFAULT_METRICS_FILE, METRICS_FILE_KEY
 from llm.schemas import CATEGORIAS, RespuestaTicket
 
 # Códigos de salida
@@ -23,40 +24,48 @@ EXIT_CONFIG_ERROR = 2       # configuración inválida: no se llamó a ningún p
 EXIT_INVALID_RESPONSE = 3   # todos los modelos respondieron, pero ninguno con JSON válido
                             # que cumpla RespuestaTicket
 
+DEFAULT_EMPRESA = "EMPRESA_SOL"  # se puede cambiar con --var empresa=...
 
 def exit_code(e: LLMError) -> int:
     """3 si TODOS los proveedores fallaron por JSON inválido o fuera del schema; si no, 1."""
-    errors = e.errors if isinstance(e, AllProvidersFailedError) else [e]
+    errors = e.errors if isinstance(e, AllProvidersFailedError) else [e] ## AllProvidersFailedError es un error contenedor de otros errores
     if errors and all(isinstance(x, InvalidJSONResponseError) for x in errors):
         return EXIT_INVALID_RESPONSE  # InvalidResponseSchemaError también es InvalidJSONResponseError
     return EXIT_LLM_ERROR
-
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Consulta un LLM vía el conector multi-proveedor.")
     ap.add_argument("prompt")
     ap.add_argument("--provider", help="forzar un proveedor (sin fallback)")
     ap.add_argument("--var", action="append", default=[], metavar="CLAVE=VALOR",
-                    help="variable del template de sistema (se puede repetir)")
-    ap.add_argument("--max-tokens", type=int, default=1024)
+                    help="variable del template de sistema (se puede enviar --var por cada variable)") ## python3 src/main.py "no recibo mi dinero" --var empresa=ACME --var prioridad=alta
+    ap.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
     ap.add_argument("--stream", action="store_true", help="mostrar la respuesta a medida que llega")
-    ap.add_argument("--env", default=str(DEFAULT_ENV_FILE), help="archivo .env a leer")
+    ap.add_argument("--env-file", default=str(DEFAULT_ENV_FILE), help="archivo .env a leer")
     args = ap.parse_args(argv)
-    variables = {}
+
+    variables = {"empresa": DEFAULT_EMPRESA}
+
     for item in args.var:
         key, separator, value = item.partition("=")
         if not separator or not key.strip():
             ap.error(f"--var debe tener el formato CLAVE=VALOR: {item!r}")
         variables[key.strip()] = value
 
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    # La prioridad no tiene valor por defecto: la tiene que enviar el cliente.
+    if not variables.get("prioridad", "").strip():
+        ap.error("falta la prioridad: enviarla con --var prioridad=VALOR")
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+
     # Configuración: el .env como base; las variables exportadas en la shell lo pisan.
-    settings = {**load_env_file(args.env), **os.environ}
+    settings = {**load_env_file(args.env_file), **os.environ}
+
     # Cada ejecución deja una línea en data/metrics.jsonl (LLM_METRICS_FILE=off lo desactiva).
     settings.setdefault(METRICS_FILE_KEY, DEFAULT_METRICS_FILE)
+
     try:
-        client = LLMClient.from_settings(
-            settings, metrics=metrics_from_settings(settings[METRICS_FILE_KEY], source="cli"))
+        client = LLMClient.from_settings(settings, source="cli")
     except ConfigError as e:
         print(f"ERROR de configuración: {e}")
         return EXIT_CONFIG_ERROR

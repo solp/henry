@@ -40,10 +40,16 @@ class JsonlMetricsWriter:
     def __call__(self, record: dict) -> None:
         if self.source:
             record = {"timestamp": record.get("timestamp"), "source": self.source, **record}
-        line = json.dumps(record, ensure_ascii=False, default=str)
+        line = json.dumps(record, ensure_ascii=False, default=str) ## convierte un diccionario en una cadena de texto en formato JSON (line)
+        
+        '''
+            Ese bloque escribe de forma segura entre hilos (thread-safe) una línea de texto (line) al final de un archivo en disco, creando
+            primero las carpetas necesarias si todavía no existen.
+            El with asegura que el archivo se cierre automáticamente al terminar el bloque.
+        '''
         with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as f:
+            self.path.parent.mkdir(parents=True, exist_ok=True) ## exist_ok: true, si la carpeta ya existe, continua
+            with self.path.open("a", encoding="utf-8") as f: ## si el archivo existe se abre en modo append
                 f.write(line + "\n")
 
     def __repr__(self) -> str:

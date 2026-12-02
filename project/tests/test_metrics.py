@@ -217,8 +217,9 @@ class WriterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "m.jsonl"
             c = lc.LLMClient.from_settings({"LLM_METRICS_FILE": str(path), "LLM_PRIMARY_PROVIDER": "anthropic",
-                                            "LLM_SECONDARY_PROVIDER": "openai", "LLM_SYSTEM_PROMPT_FILE": "default.md"})
-            self.assertEqual(c.metrics.path, path)
+                                            "LLM_SECONDARY_PROVIDER": "openai", "LLM_SYSTEM_PROMPT_FILE": "default.md"},
+                                           source="cli")
+            self.assertEqual((c.metrics.path, c.metrics.source), (path, "cli"))
             self.assertIsNone(lc.LLMClient.from_settings({"LLM_SYSTEM_PROMPT_FILE": "default.md"}).metrics)
 
 
@@ -235,11 +236,10 @@ class CLIMetricsTests(unittest.TestCase):
         with mock.patch.object(cli.LLMClient, "from_settings", return_value=fake) as fs, \
                 mock.patch.dict("os.environ", env, clear=True), mock.patch.object(cli.logging, "basicConfig"), \
                 redirect_stdout(io.StringIO()):
-            self.assertEqual(cli.main(["pregunta", "--env", "/no/existe/.env"]), 0)
+            self.assertEqual(cli.main(["pregunta", "--env-file", "/no/existe/.env", "--var", "prioridad=alta"]), 0)
         settings, kwargs = fs.call_args.args[0], fs.call_args.kwargs
         self.assertEqual(settings["LLM_METRICS_FILE"], "data/metrics.jsonl")
-        self.assertEqual((kwargs["metrics"].path, kwargs["metrics"].source),
-                         (PROJECT_ROOT / "data" / "metrics.jsonl", "cli"))
+        self.assertEqual(kwargs, {"source": "cli"})
 
 
 if __name__ == "__main__":

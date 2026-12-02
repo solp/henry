@@ -67,6 +67,7 @@ def load_system_prompt(settings: Mapping[str, str],
     name = configured or DEFAULT_SYSTEM_PROMPT_FILE
     base = Path(PROMPTS_DIR if prompts_dir is None else prompts_dir).resolve()
     path = (base / name).resolve()
+
     if not path.is_relative_to(base):
         raise ConfigError(f"{SYSTEM_PROMPT_FILE_KEY}={name!r} está fuera de la carpeta prompts")
     if not path.is_file():
@@ -75,6 +76,7 @@ def load_system_prompt(settings: Mapping[str, str],
         if configured:  # pidieron un archivo puntual: probablemente sea un error de nombre
             log.warning("no existe el prompt %r en %s: se continúa sin system", name, base)
         return None
+    
     try:
         text = _read_template(path)
     except (OSError, SyntaxError, ValueError) as e:  # ValueError incluye errores de encoding

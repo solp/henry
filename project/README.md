@@ -57,14 +57,21 @@ cp project/src/config/.env.example project/src/config/.env   # y completar las A
 ### Desde la terminal
 
 ```bash
-python3 project/src/main.py "¿Qué es un embedding?"
-python3 project/src/main.py "Resumí esto en 3 líneas: ..." --max-tokens 300
-python3 project/src/main.py "hola" --provider openai          # forzar un proveedor (sin fallback)
-python3 project/src/main.py "Contame un cuento" --stream      # mostrar el texto a medida que llega
-python3 project/src/main.py "Me cobraron dos veces" --var empresa=TicketFlow \
-  --var prioridad=alta     # variables del template (las categorías salen de RespuestaTicket)
-python3 project/src/main.py "hola" --env otra/ruta/.env       # usar otro archivo de configuración
+python3 project/src/main.py "Me cobraron dos veces" --var prioridad=alta
+python3 project/src/main.py "Me cobraron dos veces" --var prioridad=alta --var empresa=TicketFlow
+python3 project/src/main.py "La app no abre" --var prioridad=media --max-tokens 300
+python3 project/src/main.py "La app no abre" --var prioridad=media --provider openai   # sin fallback
+python3 project/src/main.py "La app no abre" --var prioridad=media --stream            # texto a medida que llega
+python3 project/src/main.py "La app no abre" --var prioridad=media --env-file otra/ruta/.env
 ```
+
+| Variable del template | De dónde sale |
+|---|---|
+| `{empresa}` | `EMPRESA_SOL` por defecto; se cambia con `--var empresa=...` |
+| `{prioridad}` | Obligatoria: `--var prioridad=...`. Si falta o está vacía, sale con código 2 sin llamar a nadie |
+| `{categorias}` | Siempre de `CATEGORIAS` (`src/llm/schemas.py`); un `--var categorias=...` se reemplaza |
+
+El template configurado tiene que usar las tres, como `system_v4.py`.
 
 Imprime las métricas (`summary()`) y la respuesta con proveedor, modelo, latencia y costo.
 
@@ -74,13 +81,13 @@ Imprime las métricas (`summary()`) y la respuesta con proveedor, modelo, latenc
 |---|---|
 | `0` | Respuesta válida |
 | `1` | Otros errores del LLM: proveedores caídos, 429, timeouts, circuito abierto, API key inválida… |
-| `2` | Configuración inválida: no se llamó a ningún proveedor |
+| `2` | Configuración o argumentos inválidos (por ejemplo, falta la prioridad): no se llamó a ningún proveedor |
 | `3` | **Todos** los modelos respondieron, pero ninguno con JSON válido que cumpla `RespuestaTicket` |
 
 El `3` solo aparece si fallaron todos por formato (JSON inválido o fuera del schema). Si uno falló por formato y otro, por ejemplo, por un 429, sale con `1`: ahí conviene reintentar más tarde, mientras que con `3` hay que revisar el prompt.
 
 ```bash
-python3 project/src/main.py "$TICKET" --var empresa=ACME --var prioridad=alta
+python3 project/src/main.py "$TICKET" --var prioridad=alta
 case $? in
   0) echo "clasificado" ;;
   3) echo "el modelo no respetó el formato: revisar el prompt" ;;
@@ -269,7 +276,7 @@ for accion in resp.data.actions:
 
 - Los textos se guardan sin espacios al principio ni al final.
 - **Si no cumple,** se lanza `InvalidResponseSchemaError`, que es un `InvalidJSONResponseError`, y se trata igual: **no se reintenta en el mismo proveedor**, se pasa al siguiente, se cobra y no cuenta para el circuit breaker. `.errors` tiene el detalle de pydantic y `.text` la respuesta.
-- **En la CLI se aplica siempre:** completa `{categorias}` con `CATEGORIAS` y valida con `RespuestaTicket`. Las categorías no se reciben desde la consola: un `--var categorias=...` se reemplaza. Por eso el template configurado tiene que usar `{categorias}` (como `system_v4.py`); con uno que no la use, como `default.md`, la llamada falla con `PromptVariablesError`.
+- **En la CLI se aplica siempre:** envía `empresa`, `prioridad` y `categorias` (de `CATEGORIAS`) y valida con `RespuestaTicket`. Con un template que no use las tres, como `default.md`, la llamada falla con `PromptVariablesError`.
 - Para otro formato de respuesta, se declara otra clase en `schemas.py` y se pasa como `response_model`.
 
 ### Mensaje completo o de a fragmentos
@@ -705,7 +712,7 @@ conviene testear la traducción de errores como en `ErrorMappingTests`, y despu�
 
 ```bash
 python3 -m unittest discover -s project/tests -v
-python3 project/src/main.py "hola" --provider mistral --max-tokens 50
+python3 project/src/main.py "hola" --var prioridad=alta --provider mistral --max-tokens 50
 ```
 
 ---
@@ -870,14 +877,14 @@ python3 tests/fake_llm_server.py --port 8765 --anthropic 429:5 --openai 500,500,
 ```
 
 En otra, apuntás la CLI al servidor. Las variables de la shell tienen prioridad sobre el `.env`,
-y `--env /no/existe` evita usar tu configuración real:
+y `--env-file /no/existe` evita usar tu configuración real:
 
 ```bash
 cd project
-LLM_PRIMARY_PROVIDER=anthropic LLM_SECONDARY_PROVIDER=openai LLM_SYSTEM_PROMPT_FILE=default.md \
+LLM_PRIMARY_PROVIDER=anthropic LLM_SECONDARY_PROVIDER=openai LLM_SYSTEM_PROMPT_FILE=system_v4.py \
 ANTHROPIC_BASE_URL=http://127.0.0.1:8765 ANTHROPIC_API_KEY=test \
 OPENAI_BASE_URL=http://127.0.0.1:8765/v1 OPENAI_API_KEY=test \
-python3 src/main.py "hola" --env /no/existe/.env
+python3 src/main.py "hola" --var prioridad=alta --env-file /no/existe/.env
 ```
 
 Los logs muestran cada decisión del cliente, y el servidor imprime cada request que recibe. Con ese guion:
