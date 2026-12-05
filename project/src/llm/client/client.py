@@ -20,7 +20,7 @@ dónde sale (un .env, os.environ, un test) lo decide quien lo usa (ver ../main.p
 llamada, arma el system final con las `variables` recibidas. No se puede pasar otro.
 
 Uso rápido (con src/ en el path):
-    from llm.client import LLMClient
+    from llm.client.client import LLMClient
     client = LLMClient.from_settings({
         "LLM_PRIMARY_PROVIDER": "anthropic", "ANTHROPIC_API_KEY": "...",
         "LLM_SECONDARY_PROVIDER": "openai", "GROQ_API_KEY": "...",
@@ -37,10 +37,12 @@ Uso rápido (con src/ en el path):
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import random
 import re
+import secrets
 import statistics
 import time
 import uuid
@@ -50,7 +52,7 @@ from typing import Any, Callable, Generator, Iterator, Mapping
 
 from pydantic import BaseModel, ValidationError
 
-from config.config import load_system_prompt
+from config.config import BOUNDARY_VARIABLE, TICKET_VARIABLE, load_prompt
 
 from .circuit_breaker import (  # noqa: F401  (re-exportados)
     CIRCUIT_CLOSED,
@@ -70,6 +72,7 @@ from .errors import (  # noqa: F401  (re-exportados para quien importe este mód
     LLMError,
     LLMTimeoutError,
     PromptVariablesError,
+    RequestRateLimitedError,
     ProviderUnavailableError,
     RateLimitError,
     RefusalError,
@@ -77,8 +80,9 @@ from .errors import (  # noqa: F401  (re-exportados para quien importe este mód
     http_errors,
     map_sdk_error,
 )
-from .metrics import METRICS_FILE_KEY, MetricsSink, metrics_from_settings
+from ..metrics import METRICS_FILE_KEY, MetricsSink, metrics_from_settings
 from .prompt_template import PromptTemplate
+from .rate_limiter import RequestRateLimiter
 from .provider import (  # noqa: F401  (re-exportados)
     DEFAULT_MODELS,
     DEFAULT_PRICING,
@@ -94,6 +98,27 @@ from .provider import (  # noqa: F401  (re-exportados)
 )
 
 log = logging.getLogger("llm")
+
+RATE_LIMIT_KEY = "LLM_RATE_LIMIT_RPM"
+DEFAULT_RATE_LIMIT_RPM = 60.0
+DEFAULT_RATE_LIMIT_BURST = 10
+
+
+def rate_limit_from_settings(value: str) -> float | None:
+    """Requests por minuto. Vacío: el valor por defecto. "off" lo desactiva (no recomendado)."""
+    value = value.split("#")[0].strip().lower()
+    if not value:
+        return DEFAULT_RATE_LIMIT_RPM
+    if value == "off":
+        log.warning("%s=off: el cliente no limita los requests", RATE_LIMIT_KEY)
+        return None
+    try:
+        rpm = float(value)
+    except ValueError:
+        raise ConfigError(f"valor inválido para {RATE_LIMIT_KEY}={value!r}") from None
+    if not rpm > 0:
+        raise ConfigError(f"{RATE_LIMIT_KEY} tiene que ser mayor a 0 (o \"off\")")
+    return rpm
 
 DEFAULT_MAX_TOKENS=1024
 
@@ -272,6 +297,9 @@ class LLMClient:
         *,
         optional: LLMProvider | None = None,
         system_prompt: str | None = None,
+        user_prompt: str | None = None,
+        user_escape: bool = False,
+        user_datamark: str | None = None,
         max_retries: int = 2,
         backoff_base_s: float = 0.5,
         backoff_max_s: float = 8.0,
@@ -285,6 +313,9 @@ class LLMClient:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.perf_counter,
         metrics: MetricsSink | None = None,
+        rate_limit_per_minute: float | None = None,
+        rate_limit_burst: int = 10,
+        rate_limit_max_wait_s: float = 0.0,
     ):
         if primary is None or secondary is None:
             raise ConfigError("se necesitan un proveedor primario y uno secundario")
@@ -312,10 +343,20 @@ class LLMClient:
         self.slow_call_ms = slow_call_ms
         # Valida el template al crear el cliente: un template roto rompe al iniciar.
         self._system_template = PromptTemplate(system_prompt) if system_prompt else None
+        # Template del mensaje del usuario (prompts .yaml): {ticket} es el texto del usuario.
+        self._user_template = PromptTemplate(user_prompt) if user_prompt else None
+        if self._user_template and TICKET_VARIABLE not in self._user_template.variables:
+            raise ConfigError("el template del usuario tiene que incluir {ticket}")
+        self.user_escape = user_escape        # escapar < > & del ticket
+        self.user_datamark = user_datamark    # reemplazar sus espacios por esta marca
         self._sleep = sleep
         self._clock = clock
         # Recibe un dict por cada complete()/stream() (p. ej. JsonlMetricsWriter); None: no se registra.
         self.metrics = metrics
+        # Límite propio de requests (None: sin límite). from_settings lo activa por defecto.
+        self.rate_limiter = (RequestRateLimiter(rate_limit_per_minute, rate_limit_burst,
+                                                rate_limit_max_wait_s, clock)
+                             if rate_limit_per_minute is not None else None)
         self._slept_s = 0.0          # total esperado (backoff y 429), para medir cada request
         self._rate_limit_waits = 0
         self.spent_usd = 0.0
@@ -335,11 +376,11 @@ class LLMClient:
     def from_settings(cls, env: Mapping[str, str], *, source: str | None = None, **overrides) -> "LLMClient":
         """Arma el cliente a partir de un dict CLAVE -> valor (ver .env.example).
 
-        `source` identifica en las métricas quién hace los requests ("cli", "eval"...).
+        `source` identifica en las métricas quién hace los requests ("cli", "eval", "cli-guard"...).
         `overrides` permite pasar argumentos extra al constructor (p. ej. `sleep` en tests).
         El prompt de sistema siempre sale de prompts/: `overrides` no puede reemplazarlo.
         """
-        system_prompt = load_system_prompt(env)  # si es obligatorio y falta, rompe al iniciar
+        prompt_file = load_prompt(env)  # si es obligatorio y falta, rompe al iniciar
 
         def get(key: str, default=None, cast: Callable = str):
             val = env.get(key, "").strip()
@@ -407,9 +448,17 @@ class LLMClient:
             circuit_half_open_successes=get("LLM_CB_HALF_OPEN_SUCCESSES", 2, int),
             circuit_max_opens=get("LLM_CB_MAX_OPENS", 5, int),
             metrics=metrics_from_settings(get(METRICS_FILE_KEY), source),
+            rate_limit_per_minute=rate_limit_from_settings(env.get(RATE_LIMIT_KEY, "")),
+            rate_limit_burst=get("LLM_RATE_LIMIT_BURST", DEFAULT_RATE_LIMIT_BURST, int),
+            rate_limit_max_wait_s=get("LLM_RATE_LIMIT_MAX_WAIT_S", 0.0, float),
         )
         client_kwargs.update(overrides)
-        client_kwargs["system_prompt"] = system_prompt
+        # El prompt siempre sale de prompts/: `overrides` no puede reemplazarlo.
+        client_kwargs.update(
+            system_prompt=prompt_file.system if prompt_file else None,
+            user_prompt=prompt_file.user if prompt_file else None,
+            user_escape=prompt_file.escape if prompt_file else False,
+            user_datamark=prompt_file.datamark if prompt_file else None)
         return cls(primary, secondary, pricing, **client_kwargs)
 
     # -- API pública ----------------------------------------------------------
@@ -423,9 +472,39 @@ class LLMClient:
         """Variables que hay que pasar en cada llamada."""
         return self._system_template.variables if self._system_template else frozenset()
 
+    @property
+    def user_prompt(self) -> str | None:
+        """Template del mensaje del usuario, sin completar (None: el texto va tal cual)."""
+        return self._user_template.text if self._user_template else None
+
     def _render_system(self, variables: Mapping[str, Any] | None) -> str | None:
         # Sin template (system opcional) no hay nada que completar.
         return self._system_template.render(variables) if self._system_template else None
+
+    def _render(self, prompt: str, variables: Mapping[str, Any] | None) -> tuple[str | None, str]:
+        """System y mensaje del usuario de un request. {ticket} y {boundary} los completa
+        el cliente: {boundary} es aleatorio y el mismo en los dos, para que el texto del
+        usuario no pueda adivinar (ni cerrar) el delimitador."""
+        variables = dict(variables or {})
+        reserved = sorted({TICKET_VARIABLE, BOUNDARY_VARIABLE} & set(variables))
+        if reserved:
+            raise PromptVariablesError(f"variables reservadas (las completa el cliente): {', '.join(reserved)}")
+        system_vars = self._system_template.variables if self._system_template else frozenset()
+        user_vars = self._user_template.variables if self._user_template else frozenset()
+        auto = {}
+        if BOUNDARY_VARIABLE in system_vars | user_vars:
+            auto[BOUNDARY_VARIABLE] = secrets.token_hex(6)
+        system = (self._system_template.render({**variables, **{k: v for k, v in auto.items() if k in system_vars}})
+                  if self._system_template else None)
+        if self._user_template is None:
+            return system, prompt
+        ticket = html.escape(prompt, quote=False) if self.user_escape else prompt
+        if self.user_datamark:
+            ticket = re.sub(r"\s+", self.user_datamark, ticket.strip())
+        values = {k: v for k, v in variables.items() if k in user_vars}
+        values.update({k: v for k, v in auto.items() if k in user_vars})
+        values[TICKET_VARIABLE] = ticket
+        return system, self._user_template.render(values)
 
     #NTH: idempotencia por id
     def complete(self, prompt: str, *, variables: Mapping[str, Any] | None = None,
@@ -441,6 +520,7 @@ class LLMClient:
         modelo, pasa al siguiente (sin reintentar en el mismo)."""
         trace = self._trace_start("complete")
         try:
+            self._throttle()
             resp = self._complete(prompt, variables, max_tokens, temperature, provider,
                                   response_model, trace.errors)
         except LLMError as e:
@@ -451,7 +531,7 @@ class LLMClient:
 
     def _complete(self, prompt, variables, max_tokens, temperature, provider, response_model,
                   errors: list[LLMError]) -> LLMResponse:
-        system = self._render_system(variables)
+        system, prompt = self._render(prompt, variables)
         for p in self._providers_to_try(self._candidates(provider), errors):
             price = self.pricing[p.model]
             if not self._within_budget(p, price, prompt, system, max_tokens, errors):
@@ -473,7 +553,7 @@ class LLMClient:
         mezclar dos respuestas distintas.
         """
         candidates = self._candidates(provider)
-        system = self._render_system(variables)  # si faltan variables, falla acá y no al iterar
+        system, prompt = self._render(prompt, variables)  # si faltan variables, falla acá y no al iterar
         return LLMStream(self._traced_stream(candidates, prompt, system, max_tokens, temperature))
 
     def _traced_stream(self, candidates, prompt, system, max_tokens,
@@ -481,6 +561,7 @@ class LLMClient:
         # Empieza a medir recién cuando el consumidor empieza a recorrer el stream.
         trace = self._trace_start("stream")
         try:
+            self._throttle()
             resp = yield from self._stream(candidates, prompt, system, max_tokens, temperature, trace.errors)
         except LLMError as e:
             self._trace_end(trace, error=e)
@@ -765,6 +846,19 @@ class LLMClient:
         message = error if error.startswith("[") else f"[{p.name}] {error}"  # los LLMError ya traen el proveedor
         log.warning("%s (costo estimado $%.6f)", message, cost)
 
+    def _throttle(self) -> None:
+        """Límite propio del cliente: espera su turno o rechaza, antes de llamar a nadie."""
+        if self.rate_limiter is None:
+            return
+        try:
+            wait = self.rate_limiter.acquire()
+        except RequestRateLimitedError as e:
+            log.warning("%s", e)
+            raise
+        if wait > 0:
+            log.info("límite del cliente: espero %.2fs para hacer el request", wait)
+            self._pause(wait)
+
     def _pause(self, seconds: float) -> None:
         self._slept_s += seconds
         self._sleep(seconds)
@@ -805,6 +899,7 @@ class LLMClient:
             "tokens": _tokens(usage),
             "latency_s": round(self._clock() - trace.t0, 3),
             "cost_usd": round(sum(r.cost_usd for r in attempts), 8),
+            "cost_usd_breakdown": self._cost_breakdown(attempts),
             "providers_tried": tried,
             "fallback": len(tried) > 1 or bool(skipped),
             "attempts_total": len(attempts),
@@ -817,6 +912,20 @@ class LLMClient:
             "attempts": [r.to_metrics() for r in attempts],
             "error": None if error is None else {"type": type(error).__name__, "message": str(error)},
         }
+
+    def _cost_breakdown(self, attempts: list[CallRecord]) -> dict:
+        """Costo de los intentos separado en prompt (entrada, incluida la caché) y completion
+        (salida). completion = tokens de salida x precio de salida; prompt = el resto."""
+        models = {p.name: p.model for p in self.providers}
+        total = sum(r.cost_usd for r in attempts)
+        completion = 0.0
+        for r in attempts:
+            price = self.pricing.get(r.model) or self.pricing.get(models.get(r.provider))
+            if price is not None:
+                completion += r.usage.output_tokens * price.output_per_mtok / 1_000_000
+        completion = min(completion, total)
+        return {"prompt": round(total - completion, 8), "completion": round(completion, 8),
+                "total": round(total, 8)}
 
     def _backoff(self, attempt: int, err: LLMError) -> float:
         # Errores transitorios que no son 429: si el server manda Retry-After, se respeta (con tope).

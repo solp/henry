@@ -5,6 +5,7 @@ Ejecutar:  python -m unittest discover -s project/tests -v
 import contextlib
 import io
 import json
+import logging
 import sys
 import tempfile
 import unittest
@@ -14,10 +15,10 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from llm import client as lc  # noqa: E402
-from llm.anthropic_provider import AnthropicProvider  # noqa: E402
-from llm.prompt_template import PromptTemplate  # noqa: E402
-from llm.schemas import CATEGORIAS, MAX_ACTIONS, RespuestaTicket  # noqa: E402
+from llm.client import client as lc  # noqa: E402
+from llm.client.anthropic_provider import AnthropicProvider  # noqa: E402
+from llm.client.prompt_template import PromptTemplate  # noqa: E402
+from llm.guardrails.schemas import CATEGORIAS, MAX_ACTIONS, RespuestaTicket  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 from config.config import (  # noqa: E402
     REQUIRES_SYSTEM_PROMPT_KEY,
@@ -80,6 +81,24 @@ def respuesta_json(category="billing", **overrides) -> str:
 
 
 CATEGORIA_OK = respuesta_json()  # respuesta que cumple RespuestaTicket
+
+
+@contextlib.contextmanager
+def capture_cli_logs(buffer):
+    """Junta en `buffer` los logs INFO+ de "llm" (la CLI escribe ahí todo lo que no es la respuesta)."""
+    logger = logging.getLogger("llm")
+    handler = logging.StreamHandler(buffer)
+    handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+    old_level, old_propagate = logger.level, logger.propagate
+    logger.setLevel(logging.INFO)
+    logger.propagate = False  # que no salgan también por handlers de otros tests (stderr)
+    logger.addHandler(handler)
+    try:
+        yield
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+        logger.propagate = old_propagate
 
 
 def make_client(primary, secondary=None, optional=None, **kw):
@@ -235,7 +254,7 @@ class RateLimitTests(unittest.TestCase):
     def test_without_retry_after_uses_exponential_backoff(self):
         a = FakeProvider("a", script=[rate_limited(), rate_limited(), ok()])
         b = FakeProvider("b")
-        with mock.patch("llm.client.random.uniform", lambda low, high: high):
+        with mock.patch("llm.client.client.random.uniform", lambda low, high: high):
             self.client(a, b).complete("hi", provider="a")
         self.assertEqual(self.clock.sleeps, [0.5, 1.0])
 
@@ -247,7 +266,7 @@ class RateLimitTests(unittest.TestCase):
     def test_waits_for_first_released_provider(self):
         a = FakeProvider("a", script=[rate_limited(30)])
         b = FakeProvider("b", script=[rate_limited(), ok()])
-        with mock.patch("llm.client.random.uniform", lambda low, high: high):
+        with mock.patch("llm.client.client.random.uniform", lambda low, high: high):
             r = self.client(a, b).complete("hi")
         self.assertEqual((r.provider, self.clock.sleeps, a.calls), ("b", [0.5], 1))
 
@@ -331,19 +350,19 @@ class UsageMappingTests(unittest.TestCase):
     """Traducción del `usage` de cada SDK a Usage (con objetos falsos, sin SDK)."""
 
     def test_openai_separates_cached_tokens(self):
-        from llm.openai_provider import usage_from_openai
+        from llm.client.openai_provider import usage_from_openai
         u = SimpleNamespace(prompt_tokens=1200, completion_tokens=300,
                             prompt_tokens_details=SimpleNamespace(cached_tokens=1000),
                             completion_tokens_details=SimpleNamespace(reasoning_tokens=120))
         self.assertEqual(usage_from_openai(u), lc.Usage(200, 300, cache_read_tokens=1000, reasoning_tokens=120))
 
     def test_openai_without_details(self):
-        from llm.openai_provider import usage_from_openai
+        from llm.client.openai_provider import usage_from_openai
         u = SimpleNamespace(prompt_tokens=50, completion_tokens=5)
         self.assertEqual(usage_from_openai(u), lc.Usage(50, 5))
 
     def test_anthropic_cache_fields(self):
-        from llm.anthropic_provider import usage_from_anthropic
+        from llm.client.anthropic_provider import usage_from_anthropic
         u = SimpleNamespace(input_tokens=200, output_tokens=300,
                             cache_read_input_tokens=1000, cache_creation_input_tokens=None)
         self.assertEqual(usage_from_anthropic(u), lc.Usage(200, 300, cache_read_tokens=1000))
@@ -376,7 +395,7 @@ def chunk(content=None, finish=None, usage=None, refusal=None, empty=False):
 
 class OpenAIStreamTests(unittest.TestCase):
     def provider(self, result):
-        from llm.openai_provider import OpenAIProvider
+        from llm.client.openai_provider import OpenAIProvider
         p = OpenAIProvider("openai", "gpt-x", api_key="k")
         self.calls = []
 
@@ -502,18 +521,18 @@ class AnthropicBillingTests(unittest.TestCase):
                                usage=SimpleNamespace(iterations=iterations))
 
     def test_without_fallback_uses_normal_usage(self):
-        from llm.anthropic_provider import billed_from_anthropic
+        from llm.client.anthropic_provider import billed_from_anthropic
         m = self.message([self.entry("message", "a", 10, 5)], [])
         self.assertIsNone(billed_from_anthropic(m))
 
     def test_unbilled_pre_output_refusal_is_skipped(self):
-        from llm.anthropic_provider import billed_from_anthropic
+        from llm.client.anthropic_provider import billed_from_anthropic
         m = self.message([self.entry("message", "a", 500, 0),
                           self.entry("fallback_message", "b", 400, 20)], ["cyber"])
         self.assertEqual(billed_from_anthropic(m), [("b", lc.Usage(400, 20))])
 
     def test_billed_refusals_are_counted(self):
-        from llm.anthropic_provider import billed_from_anthropic
+        from llm.client.anthropic_provider import billed_from_anthropic
         pre = self.message([self.entry("message", "a", 500, 0),
                             self.entry("fallback_message", "b", 400, 20)], ["bio"])
         mid = self.message([self.entry("message", "a", 500, 30),
@@ -590,7 +609,10 @@ class LoadEnvFileTests(unittest.TestCase):
             "export LLM_BUDGET_USD=1.5\n"
             'OPENAI_API_KEY="sk-archivo"\n'
             "OPENAI_MODEL=gpt-x  # modelo nuevo\n"
-            "VACIA=\n",
+            "VACIA=\n"
+            "VACIA_COMENTADA=      # sin valor\n"
+            "CON_TAB=x\t# comentario\n"
+            "NUMERAL=a#b\n",
             encoding="utf-8",
         )
         self.assertEqual(load_env_file(path), {
@@ -598,6 +620,9 @@ class LoadEnvFileTests(unittest.TestCase):
             "OPENAI_API_KEY": "sk-archivo",
             "OPENAI_MODEL": "gpt-x",
             "VACIA": "",
+            "VACIA_COMENTADA": "",
+            "CON_TAB": "x",
+            "NUMERAL": "a#b",
         })
 
     def test_missing_file_is_empty(self):
@@ -614,19 +639,19 @@ class BackoffTests(unittest.TestCase):
 
     def test_upper_bound_doubles_until_max(self):
         c = make_client(FakeProvider("a"))
-        with mock.patch("llm.client.random.uniform", lambda low, high: high):
+        with mock.patch("llm.client.client.random.uniform", lambda low, high: high):
             delays = [c._jittered_delay(n) for n in range(1, 7)]
         self.assertEqual(delays, [0.5, 1, 2, 4, 8, 8])
 
     def test_lower_bound_is_half(self):
         c = make_client(FakeProvider("a"))
-        with mock.patch("llm.client.random.uniform", lambda low, high: low):
+        with mock.patch("llm.client.client.random.uniform", lambda low, high: low):
             delays = [c._jittered_delay(n) for n in range(1, 7)]
         self.assertEqual(delays, [0.25, 0.5, 1, 2, 4, 4])
 
     def test_jitter_range_is_half_delay_to_delay(self):
         c = make_client(FakeProvider("a"))
-        with mock.patch("llm.client.random.uniform", return_value=3.0) as uniform:
+        with mock.patch("llm.client.client.random.uniform", return_value=3.0) as uniform:
             self.assertEqual(c._jittered_delay(4), 3.0)
         uniform.assert_called_once_with(2.0, 4.0)
 
@@ -645,7 +670,7 @@ class BackoffTests(unittest.TestCase):
 
     def test_uses_configured_base_and_max(self):
         c = make_client(FakeProvider("a"), backoff_base_s=1, backoff_max_s=3)
-        with mock.patch("llm.client.random.uniform", lambda low, high: high):
+        with mock.patch("llm.client.client.random.uniform", lambda low, high: high):
             self.assertEqual([c._jittered_delay(n) for n in range(1, 5)], [1, 2, 3, 3])
 
     def test_transient_error_respects_retry_after_up_to_max(self):
@@ -657,7 +682,7 @@ class BackoffTests(unittest.TestCase):
         clock = ManualClock()
         a = FakeProvider("a", script=[rate_limited(), ok(), rate_limited(), ok()])
         c = make_client(a, clock=clock, sleep=clock.sleep)
-        with mock.patch("llm.client.random.uniform", lambda low, high: high):
+        with mock.patch("llm.client.client.random.uniform", lambda low, high: high):
             c.complete("hi", provider="a")
             c.complete("hi", provider="a")
         self.assertEqual(clock.sleeps, [0.5, 0.5])
@@ -1027,7 +1052,7 @@ class OpenAIProviderTests(unittest.TestCase):
         self.sdk = fake_sdk()
 
     def provider(self, result):
-        from llm.openai_provider import OpenAIProvider
+        from llm.client.openai_provider import OpenAIProvider
         p = OpenAIProvider("openai", "gpt-x", api_key="k")
         self.calls = []
 
@@ -1082,14 +1107,14 @@ class OpenAIProviderTests(unittest.TestCase):
         self.assertEqual(out[-1].completion.usage, lc.Usage())
 
     def test_missing_sdk_is_config_error(self):
-        from llm.openai_provider import OpenAIProvider
+        from llm.client.openai_provider import OpenAIProvider
         p = OpenAIProvider("openai", "gpt-x", api_key="k")
         with mock.patch.dict(sys.modules, {"openai": None}):
             with self.assertRaises(lc.ConfigError):
                 p.complete("hola", **self.ARGS)
 
     def test_missing_api_key_is_auth_error(self):
-        from llm.openai_provider import OpenAIProvider
+        from llm.client.openai_provider import OpenAIProvider
         p = OpenAIProvider("openai", "gpt-x")
         with mock.patch.dict(sys.modules, {"openai": SimpleNamespace()}):
             with self.assertRaises(lc.AuthError):
@@ -1418,7 +1443,7 @@ class SDKClientConstructionTests(unittest.TestCase):
                 p.complete("hola", **self.ARGS)
 
     def test_openai_client_disables_sdk_retries_and_is_reused(self):
-        from llm.openai_provider import OpenAIProvider
+        from llm.client.openai_provider import OpenAIProvider
         factory = mock.Mock(return_value=object())
         p = OpenAIProvider("openai", "m", api_key="k", timeout_s=12)
         with mock.patch.dict(sys.modules, {"openai": SimpleNamespace(OpenAI=factory)}):
@@ -1426,7 +1451,7 @@ class SDKClientConstructionTests(unittest.TestCase):
         factory.assert_called_once_with(base_url=None, api_key="k", timeout=12, max_retries=0)
 
     def test_anthropic_usage_none(self):
-        from llm.anthropic_provider import usage_from_anthropic
+        from llm.client.anthropic_provider import usage_from_anthropic
         self.assertEqual(usage_from_anthropic(None), lc.Usage())
 
     def test_failure_while_open_does_not_extend_wait(self):
@@ -1605,7 +1630,9 @@ class SystemPromptCLITests(unittest.TestCase):
     def settings(self, file_name, required="false"):
         return {SYSTEM_PROMPT_FILE_KEY: file_name, REQUIRES_SYSTEM_PROMPT_KEY: required,
                 "LLM_PRIMARY_PROVIDER": "anthropic", "LLM_SECONDARY_PROVIDER": "openai",
-                "LLM_OPTIONAL_PROVIDER": "", "LLM_METRICS_FILE": "off"}  # no escribir en data/
+                "LLM_OPTIONAL_PROVIDER": "", "LLM_METRICS_FILE": "off",  # no escribir en data/
+                "LLM_INPUT_GUARD": "off",  # el guard se prueba en test_sanitizer.py
+                "LLM_OUTPUT_JUDGE": "off", "LLM_JUDGE_SAFETY": "off"}  # el juez, en test_judge.py
 
     def fake_types(self, script, created):
         def factory(name, model, **kwargs):
@@ -1619,8 +1646,9 @@ class SystemPromptCLITests(unittest.TestCase):
         out, created = io.StringIO(), {}
         with mock.patch("config.config.PROMPTS_DIR", self.prompts), \
                 mock.patch.dict("os.environ", self.settings(file_name, required)), \
-                mock.patch("llm.client.provider_types", return_value=self.fake_types(script, created)), \
-                mock.patch.object(cli.logging, "basicConfig"), contextlib.redirect_stdout(out):
+                mock.patch("llm.client.client.provider_types", return_value=self.fake_types(script, created)), \
+                mock.patch.object(cli.logging, "basicConfig"), contextlib.redirect_stdout(out), \
+                capture_cli_logs(io.StringIO()):
             code = cli.main(["pregunta", "--env-file", "/no/existe/.env", "--var", "prioridad=alta", *args])
         return code, out.getvalue(), created.get("anthropic")
 
@@ -1642,7 +1670,7 @@ class SystemPromptCLITests(unittest.TestCase):
     def test_required_missing_file_returns_2_without_creating_providers(self):
         code, out, a = self.run_cli("no-existe.md", [ok()], required="true")
         self.assertEqual((code, a), (2, None))
-        self.assertIn("ERROR de configuración", out)
+        self.assertEqual(json.loads(out)["error"]["type"], "ConfigError")  # también sale en JSON
 
     def test_not_required_missing_file_runs_without_system(self):
         with self.assertLogs("llm", level="WARNING"):
@@ -1966,7 +1994,7 @@ class ResponseModelTests(unittest.TestCase):
             "hi", response_model=self.Model)
         self.assertIsInstance(r.data, self.Model)
         self.assertEqual(r.data.category, "billing")
-        self.assertEqual(r.to_dict()["data"], respuesta())
+        self.assertEqual(r.to_dict()["data"], {"reasoning": None, **respuesta()})  # reasoning es opcional
 
     def test_schema_error_falls_back_without_retrying_and_is_charged(self):
         a = FakeProvider("a", script=[ok(respuesta_json("otra")), ok(respuesta_json("billing"))])
@@ -2078,12 +2106,18 @@ class CLITests(unittest.TestCase):
     """main.py con el cliente reemplazado: no lee configuración real ni llama a APIs."""
 
     def run_cli(self, client, *args):
+        """Devuelve (código, stdout + logs). `self.stdout` y `self.logs` quedan por separado."""
         import main as cli
-        out = io.StringIO()
+        out, logs = io.StringIO(), io.StringIO()
         with mock.patch.object(cli.LLMClient, "from_settings", return_value=client), \
-                mock.patch.object(cli.logging, "basicConfig"), contextlib.redirect_stdout(out):
+                mock.patch.dict("os.environ", {"LLM_METRICS_FILE": "off"}), \
+                mock.patch.object(cli.InputSanitizer, "from_settings", return_value=cli.InputSanitizer()), \
+                mock.patch.object(cli.ResponseJudge, "from_settings", return_value=cli.ResponseJudge()), \
+                mock.patch.object(cli.logging, "basicConfig"), contextlib.redirect_stdout(out), \
+                capture_cli_logs(logs):
             code = cli.main(["pregunta", "--env-file", "/no/existe/.env", "--var", "prioridad=alta", *args])
-        return code, out.getvalue()
+        self.stdout, self.logs = out.getvalue(), logs.getvalue()
+        return code, self.stdout + self.logs
 
     TEMPLATE = "{empresa} | {prioridad} | {categorias}"
 
@@ -2111,6 +2145,14 @@ class CLITests(unittest.TestCase):
     def test_complete_prints_response(self):
         code, out = self.run_cli(make_client(FakeProvider("a", script=[ok(respuesta_json("billing"))])))
         self.assertEqual(code, 0)
+        # por stdout sale solo la salida del request, en JSON; lo demás va a los logs
+        out_json = json.loads(self.stdout)
+        self.assertEqual(list(out_json), ["answer", "confidence", "category", "actions", "model", "latency_s", "cost_usd", "fallback", "error", "rejected"])
+        self.assertEqual({k: out_json[k] for k in respuesta("billing")}, respuesta("billing"))
+        self.assertEqual((out_json["model"], out_json["cost_usd"], out_json["fallback"], out_json["error"]),
+                         ("cheap", 0.002, False, None))
+        self.assertIn("confianza: categorizador 0.90 (juez apagado)", self.logs)
+        self.assertIn('"spent_usd"', self.logs)
         self.assertIn('"category": "billing"', out)
         self.assertIn("--- a / cheap", out)
         self.assertIn('"spent_usd"', out)
@@ -2206,10 +2248,12 @@ class CLITests(unittest.TestCase):
         import main as cli
         out = io.StringIO()
         with mock.patch.object(cli.LLMClient, "from_settings", side_effect=lc.ConfigError("mal")), \
-                mock.patch.object(cli.logging, "basicConfig"), contextlib.redirect_stdout(out):
+                mock.patch.object(cli.logging, "basicConfig"), contextlib.redirect_stdout(out), \
+                capture_cli_logs(io.StringIO()):
             code = cli.main(["pregunta", "--env-file", "/no/existe/.env", "--var", "prioridad=alta"])
         self.assertEqual(code, 2)
-        self.assertIn("ERROR de configuración", out.getvalue())
+        error = json.loads(out.getvalue())["error"]
+        self.assertEqual((error["llm"], error["type"]), (None, "ConfigError"))
 
 
 if __name__ == "__main__":

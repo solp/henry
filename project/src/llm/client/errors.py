@@ -74,6 +74,46 @@ class InvalidResponseSchemaError(InvalidJSONResponseError):
         self.errors = errors or []
 
 
+class RequestRateLimitedError(LLMError):
+    """El cliente rechazó el request por su propio límite (LLM_RATE_LIMIT_*), sin llamar
+    a ningún proveedor. `retry_after_s` dice en cuántos segundos hay lugar.
+    No es un RateLimitError: no viene de un proveedor ni dispara fallback."""
+    retryable = True
+
+
+class UnsafeInputError(LLMError):
+    """El texto del usuario se rechazó por seguridad, sin pasarlo al modelo de soporte.
+
+    `source`: "blocklist" (palabra prohibida, sin llamar a ningún LLM) o "guard"
+    (lo marcó el LLM evaluador). `category`: riesgo principal. `matches`: términos
+    encontrados (blocklist). `scores`: puntajes por categoría (guard)."""
+
+    def __init__(self, message: str, *, category: str, source: str,
+                 matches: tuple[str, ...] = (), scores: dict[str, float] | None = None, **kwargs):
+        super().__init__(message, **kwargs)
+        self.category = category
+        self.source = source
+        self.matches = tuple(matches)
+        self.scores = scores or {}
+
+
+class UnsafeOutputError(LLMError):
+    """La respuesta del categorizador se bloqueó por seguridad: no se debe mostrar.
+
+    `source`: "local" (chequeo sin LLM: malas palabras, API keys, tarjetas, fragmentos
+    del prompt) o "judge" (lo marcó el LLM juez). `category`: riesgo principal.
+    `matches`: qué se encontró, sin mostrar el dato (p. ej. "api key"). `scores`:
+    puntajes por categoría (judge)."""
+
+    def __init__(self, message: str, *, category: str, source: str,
+                 matches: tuple[str, ...] = (), scores: dict[str, float] | None = None, **kwargs):
+        super().__init__(message, **kwargs)
+        self.category = category
+        self.source = source
+        self.matches = tuple(matches)
+        self.scores = scores or {}
+
+
 class PromptVariablesError(LLMError):
     """Las variables de la llamada no coinciden con las del template del prompt."""
 

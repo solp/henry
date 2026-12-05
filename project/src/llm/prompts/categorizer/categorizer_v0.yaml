@@ -1,0 +1,11 @@
+version: v0
+technique: instrucción mínima (una oración)
+description: >-
+  Una sola oración con la tarea y el formato. Sin rol, contexto ni ejemplos: es la línea de
+  base para medir cuánto aportan las demás versiones.
+
+system: >-
+  Clasificá el ticket de un cliente de {empresa} (prioridad {prioridad}) en una de estas
+  categorías: {categorias}, y respondé solo un JSON con "answer" (respuesta breve para el
+  cliente, en su idioma), "confidence" (de 0 a 1), "category" y "actions" (lista de acciones
+  para el agente humano).

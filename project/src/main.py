@@ -1,6 +1,12 @@
 """CLI del conector LLM.
 
-    python project/src/main.py "tu pregunta" [--provider openai] [--env-file ruta/.env]
+    python project/src/main.py "tu pregunta" --var prioridad=alta [--provider openai] [--env-file ruta/.env]
+
+Por stdout sale siempre un JSON (ver TicketPipeline): la respuesta (answer, confidence,
+category, actions) más el modelo, la latencia del LLM, el costo total del request, si hubo
+fallback, si la respuesta era insegura (con LLM_JUDGE_SAFETY=on), y el error o el rechazo
+con quién lo generó. Con el juez prendido, `confidence` es la del juez. Todo lo demás
+(resumen, confianza del categorizador y del juez) va a los logs de consola (stderr).
 """
 
 from __future__ import annotations
@@ -11,11 +17,14 @@ import logging
 import os
 
 from config.config import DEFAULT_ENV_FILE, load_env_file
-from llm.errors import AllProvidersFailedError, ConfigError, InvalidJSONResponseError, LLMError
-from llm.client import LLMClient
-from llm.client import DEFAULT_MAX_TOKENS
+from llm.client.client import DEFAULT_MAX_TOKENS, LLMClient  # noqa: F401  (los tests lo reemplazan)
+from llm.client.errors import (AllProvidersFailedError, ConfigError, InvalidJSONResponseError, LLMError,
+                               UnsafeOutputError)
+from llm.guardrails.judge import ResponseJudge  # noqa: F401  (los tests lo reemplazan)
+from llm.guardrails.sanitizer import InputSanitizer  # noqa: F401  (los tests lo reemplazan)
+from llm.guardrails.schemas import CATEGORIAS
 from llm.metrics import DEFAULT_METRICS_FILE, METRICS_FILE_KEY
-from llm.schemas import CATEGORIAS, RespuestaTicket
+from llm.pipeline import STATUS_ERROR, STATUS_REJECTED, STATUS_REVIEW, TicketPipeline, error_output
 
 # Códigos de salida
 EXIT_OK = 0
@@ -23,8 +32,18 @@ EXIT_LLM_ERROR = 1          # proveedores caídos, 429, timeouts, circuito abier
 EXIT_CONFIG_ERROR = 2       # configuración inválida: no se llamó a ningún proveedor
 EXIT_INVALID_RESPONSE = 3   # todos los modelos respondieron, pero ninguno con JSON válido
                             # que cumpla RespuestaTicket
+EXIT_UNSAFE_INPUT = 4       # el texto del usuario se rechazó por seguridad (lista negra o guard)
+EXIT_NEEDS_REVIEW = 5       # el juez tiene baja confianza en la respuesta: revisión humana
+EXIT_UNSAFE_OUTPUT = 6      # la respuesta se bloqueó por seguridad: no se muestra
 
 DEFAULT_EMPRESA = "EMPRESA_SOL"  # se puede cambiar con --var empresa=...
+
+log = logging.getLogger("llm.cli")
+
+
+def emit(output: dict) -> None:
+    """Lo único que sale por stdout: la salida del request, en JSON."""
+    print(json.dumps(output, indent=2, ensure_ascii=False))
 
 def exit_code(e: LLMError) -> int:
     """3 si TODOS los proveedores fallaron por JSON inválido o fuera del schema; si no, 1."""
@@ -39,7 +58,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--provider", help="forzar un proveedor (sin fallback)")
     ap.add_argument("--var", action="append", default=[], metavar="CLAVE=VALOR",
                     help="variable del template de sistema (se puede enviar --var por cada variable)") ## python3 src/main.py "no recibo mi dinero" --var empresa=ACME --var prioridad=alta
-    ap.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
+    ap.add_argument("--max-tokens", type=int, default=None,
+                    help=f"tokens máximos del categorizador (default: LLM_MAX_TOKENS o {DEFAULT_MAX_TOKENS})")
     ap.add_argument("--stream", action="store_true", help="mostrar la respuesta a medida que llega")
     ap.add_argument("--env-file", default=str(DEFAULT_ENV_FILE), help="archivo .env a leer")
     args = ap.parse_args(argv)
@@ -61,39 +81,64 @@ def main(argv: list[str] | None = None) -> int:
     # Configuración: el .env como base; las variables exportadas en la shell lo pisan.
     settings = {**load_env_file(args.env_file), **os.environ}
 
-    # Cada ejecución deja una línea en data/metrics.jsonl (LLM_METRICS_FILE=off lo desactiva).
+    # Cada ejecución deja una línea en metrics/result.jsonl (LLM_METRICS_FILE=off lo desactiva).
     settings.setdefault(METRICS_FILE_KEY, DEFAULT_METRICS_FILE)
 
     try:
-        client = LLMClient.from_settings(settings, source="cli")
+        # Categorizador, evaluador del texto del usuario (LLM_INPUT_GUARD) y juez de la
+        # respuesta (LLM_OUTPUT_JUDGE / LLM_JUDGE_SAFETY).
+        pipeline = TicketPipeline.from_settings(settings, source="cli")
+        if pipeline.judge.enabled and args.stream:
+            # En streaming el texto se muestra mientras llega: el juez no podría frenarlo.
+            raise ConfigError("--stream no se puede usar con el juez prendido (LLM_OUTPUT_JUDGE=on)")
     except ConfigError as e:
-        print(f"ERROR de configuración: {e}")
+        log.error("configuración inválida: %s", e)
+        emit(error_output(e))
         return EXIT_CONFIG_ERROR
 
     # Las categorías no vienen de la consola: salen de RespuestaTicket, y la respuesta
     # se valida contra esa clase.
     variables["categorias"] = list(CATEGORIAS)
 
-    try:
-        if args.stream:
-            stream = client.stream(args.prompt, variables=variables, max_tokens=args.max_tokens,
-                                   provider=args.provider)
-            for texto in stream:
-                print(texto, end="", flush=True)
-            print()
-            r = stream.response
-        else:
-            r = client.complete(args.prompt, variables=variables, max_tokens=args.max_tokens,
-                                provider=args.provider, response_model=RespuestaTicket)
-    except LLMError as e:
-        print(f"ERROR: {e}")
-        return exit_code(e)
-    finally:
-        print(json.dumps(client.summary(), indent=2, ensure_ascii=False))
-    header = f"--- {r.provider} / {r.model} ({r.latency_ms:.0f} ms, ${r.cost_usd:.6f}) ---"
-    print(f"\n{header}" if args.stream else f"\n{header}\n{r.text}")
-    return EXIT_OK
+    on_text = (lambda text: print(text, end="", flush=True)) if args.stream else None
+    result = pipeline.run(args.prompt, variables, max_tokens=args.max_tokens, provider=args.provider,
+                          on_text=on_text)
+    if args.stream:
+        print()
+    out = result.output
 
+    log.info("resumen:\n%s", json.dumps(pipeline.summary(), indent=2, ensure_ascii=False))
+    if out["model"]:
+        log.info("--- %s / %s (%.3f s, total del request $%.6f%s) ---", result.metrics["provider"], out["model"],
+                 out["latency_s"], out["cost_usd"], ", con fallback" if out["fallback"] else "")
+    confidence = result.metrics["confidence"]
+    if confidence["categorizer"] is not None:
+        if result.juicio is None:
+            log.info("confianza: categorizador %.2f (juez apagado)", confidence["categorizer"])
+        else:
+            log.info("confianza: categorizador %.2f, juez %.2f -> se informa la del juez",
+                     confidence["categorizer"], confidence["judge"])
+            log.info("juez: %s", json.dumps(result.juicio.model_dump(), ensure_ascii=False))
+
+    if args.stream:   # el texto ya salió por stdout; el resto va a los logs
+        log.info("salida: %s", json.dumps(out, ensure_ascii=False))
+    else:
+        emit(out)
+
+    if result.status == STATUS_REJECTED:
+        rejected = out["rejected"]
+        side = "BLOQUEADO" if isinstance(result.error, UnsafeOutputError) else "RECHAZADO"
+        log.warning("%s por %s: %s", side, rejected["by"], rejected["reason"])
+        return EXIT_UNSAFE_OUTPUT if isinstance(result.error, UnsafeOutputError) else EXIT_UNSAFE_INPUT
+    if result.status == STATUS_ERROR:
+        log.error("en el LLM %s: %s", out["error"]["llm"], result.error)
+        return exit_code(result.error)
+    if result.status == STATUS_REVIEW:
+        log.warning("REVISIÓN MANUAL: confianza del juez %.2f (mínimo %.2f), categoría %s",
+                    result.juicio.confidence, pipeline.judge.min_confidence,
+                    "ok" if result.juicio.category_ok else "incorrecta")
+        return EXIT_NEEDS_REVIEW
+    return EXIT_OK
 
 if __name__ == "__main__":
     raise SystemExit(main())

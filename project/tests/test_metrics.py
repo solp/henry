@@ -1,4 +1,4 @@
-"""Métricas por request (data/metrics.jsonl): un registro por cada complete() o stream()."""
+"""Métricas por request (metrics/result.jsonl): un registro por cada complete() o stream()."""
 
 import json
 import sys
@@ -9,9 +9,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from llm import client as lc  # noqa: E402
+from llm.client import client as lc  # noqa: E402
 from llm.metrics import PROJECT_ROOT, JsonlMetricsWriter, metrics_from_settings, resolve_metrics_path  # noqa: E402
-from test_llm_conector import CATEGORIA_OK, FakeProvider, ManualClock, make_client, ok  # noqa: E402
+from test_llm_conector import capture_cli_logs, CATEGORIA_OK, FakeProvider, ManualClock, make_client, ok  # noqa: E402
 
 
 def client(*providers, **kw):
@@ -203,7 +203,7 @@ class WriterTests(unittest.TestCase):
         self.assertIn("ñ", lines[1])
 
     def test_relative_paths_are_relative_to_project(self):
-        self.assertEqual(resolve_metrics_path("data/metrics.jsonl"), PROJECT_ROOT / "data" / "metrics.jsonl")
+        self.assertEqual(resolve_metrics_path("metrics/result.jsonl"), PROJECT_ROOT / "metrics" / "result.jsonl")
         self.assertEqual(resolve_metrics_path("/tmp/x.jsonl"), Path("/tmp/x.jsonl"))
 
     def test_from_settings_values(self):
@@ -233,13 +233,21 @@ class CLIMetricsTests(unittest.TestCase):
         import main as cli
         fake = make_client(FakeProvider("a", script=[ok(CATEGORIA_OK)]))
         env = {k: v for k, v in os.environ.items() if k != "LLM_METRICS_FILE"}
+        rows = []
+        # El pipeline escribe la fila: se reemplaza el writer para no tocar el metrics/result.jsonl real.
         with mock.patch.object(cli.LLMClient, "from_settings", return_value=fake) as fs, \
+                mock.patch.object(cli.InputSanitizer, "from_settings", return_value=cli.InputSanitizer()), \
+                mock.patch.object(cli.ResponseJudge, "from_settings", return_value=cli.ResponseJudge()), \
+                mock.patch("llm.pipeline.metrics_from_settings", return_value=rows.append) as mfs, \
                 mock.patch.dict("os.environ", env, clear=True), mock.patch.object(cli.logging, "basicConfig"), \
-                redirect_stdout(io.StringIO()):
+                redirect_stdout(io.StringIO()), capture_cli_logs(io.StringIO()):
             self.assertEqual(cli.main(["pregunta", "--env-file", "/no/existe/.env", "--var", "prioridad=alta"]), 0)
         settings, kwargs = fs.call_args.args[0], fs.call_args.kwargs
-        self.assertEqual(settings["LLM_METRICS_FILE"], "data/metrics.jsonl")
+        self.assertEqual(settings["LLM_METRICS_FILE"], "metrics/result.jsonl")
         self.assertEqual(kwargs, {"source": "cli"})
+        self.assertEqual(mfs.call_args.args, ("metrics/result.jsonl", "cli"))
+        self.assertEqual(len(rows), 1)  # una sola fila por request
+        self.assertEqual((rows[0]["status"], rows[0]["model"]), ("ok", "cheap"))
 
 
 if __name__ == "__main__":

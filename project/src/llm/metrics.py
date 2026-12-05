@@ -17,7 +17,7 @@ from typing import Callable
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 METRICS_FILE_KEY = "LLM_METRICS_FILE"
-DEFAULT_METRICS_FILE = "data/metrics.jsonl"
+DEFAULT_METRICS_FILE = "metrics/result.jsonl"
 DISABLED_VALUES = {"off", "none", "false", "0"}
 
 MetricsSink = Callable[[dict], None]
