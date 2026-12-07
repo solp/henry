@@ -1,4 +1,5 @@
 .env
 __pycache__/
 .DS_Store
-metrics/
+# Solo los datos de métricas: el código de src/llm/metrics/ sí se sube.
+**/metrics/*.jsonl

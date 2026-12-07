@@ -1,4 +1,4 @@
-"""TicketPipeline: salida de cada request y su fila en metrics/result.jsonl."""
+"""TicketPipeline: salida de cada request y su fila en src/llm/metrics/result.jsonl."""
 
 import sys
 import unittest
@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from llm.client import client as lc  # noqa: E402
 from llm.guardrails.judge import ResponseJudge  # noqa: E402
 from llm.guardrails.sanitizer import InputSanitizer  # noqa: E402
-from llm.pipeline import TicketPipeline  # noqa: E402
+from llm.pipeline import REJECTION_MESSAGE, TicketPipeline  # noqa: E402
 from test_judge import judge, juicio, salida  # noqa: E402
 from test_llm_conector import FakeProvider, make_client, ok, respuesta_json  # noqa: E402
 from test_sanitizer import evaluacion, guard_client  # noqa: E402
@@ -41,14 +41,26 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(list(r.output), OUTPUT_KEYS)  # sin juez de seguridad: sin unsafe_output
         o = r.output
         self.assertEqual((o["category"], o["confidence"], o["model"], o["cost_usd"], o["fallback"]),
-                         ("billing", 0.9, "cheap", 0.002, False))
+                         ("billing", 0.9, "cheap", 0.002, None))
         self.assertEqual((o["error"], o["rejected"]), (None, None))
         self.assertIsInstance(o["latency_s"], float)
 
     def test_fallback_when_a_provider_fails(self):
         r = run(categorizer(lc.AuthError("key"), secondary=FakeProvider("b", script=[ok(respuesta_json())])))
-        self.assertEqual((r.status, r.output["fallback"], r.metrics["provider"]), ("ok", True, "b"))
-        self.assertEqual((r.metrics["categorizer"]["error"], r.metrics["categorizer"]["fallback"]), (True, True))
+        self.assertEqual((r.status, r.metrics["provider"]), ("ok", "b"))
+        # La salida dice de qué modelo a cuál cambió y por qué.
+        self.assertEqual(r.output["fallback"], {
+            "from": "a:cheap", "to": "b:cheap", "reason": "AuthError",
+            "message": "fallback triggered: model changed from a:cheap to b:cheap (AuthError)"})
+        c = r.metrics["categorizer"]
+        self.assertEqual((c["error"], c["fallback"], c["fallback_from"], c["fallback_to"], c["fallback_reason"]),
+                         (True, True, "a:cheap", "b:cheap", "AuthError"))
+
+    def test_fallback_without_answer_says_no_model_answered(self):
+        r = run(categorizer(lc.AuthError("key"), secondary=FakeProvider("b", script=[lc.AuthError("key")])))
+        self.assertEqual(r.status, "error")
+        self.assertEqual((r.output["fallback"]["from"], r.output["fallback"]["to"]), ("a:cheap", None))
+        self.assertIn("a:cheap failed and no other model answered", r.output["fallback"]["message"])
 
     def test_total_cost_includes_every_llm(self):
         guard, _ = guard_client(evaluacion())
@@ -107,8 +119,9 @@ class ErrorAndRejectionTests(unittest.TestCase):
                 self.assertTrue(r.output["rejected"]["reason"])
                 self.assertIsNone(r.output["error"])
                 if by.startswith("judge"):  # la respuesta insegura no se devuelve
-                    self.assertEqual((r.output["answer"], r.output["actions"], r.output["unsafe_output"]),
-                                     (None, None, True))
+                    self.assertEqual((r.output["actions"], r.output["unsafe_output"]), (None, True))
+                # siempre: un mensaje seguro como answer, y el motivo en `rejected`
+                self.assertEqual(r.output["answer"], REJECTION_MESSAGE)
 
 
 class MetricsRowTests(unittest.TestCase):

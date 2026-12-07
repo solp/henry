@@ -115,8 +115,7 @@ class ConfidenceTests(unittest.TestCase):
         self.assertFalse(j.enabled)
         with self.assertRaises(le.ConfigError):
             j.evaluate(TICKET, rt())
-        with self.assertRaises(le.ConfigError):
-            ResponseJudge(None, llm(SAFETY_PROMPT)[0])  # seguridad sin juez
+        self.assertTrue(ResponseJudge(None, llm(SAFETY_PROMPT)[0]).active)  # seguridad sin confianza
 
 
 class LocalSafetyTests(unittest.TestCase):
@@ -219,8 +218,7 @@ class SettingsTests(unittest.TestCase):
     def test_on_builds_own_clients(self):
         env = {**self.JUDGE, "LLM_JUDGE_SAFETY": "on", "OPENAI_API_KEY": "cat", "OPENAI_MODEL": "x",
                "LLM_METRICS_FILE": "data/x.jsonl"}
-        with self.assertLogs("llm", "INFO"):
-            j = ResponseJudge.from_settings(env, source="cli-judge")
+        j = ResponseJudge.from_settings(env, source="cli-judge")
         for client, prompt in ((j.judge, CONFIDENCE_PROMPT), (j.safety, SAFETY_PROMPT)):
             self.assertEqual(client.system_prompt, prompt)
             self.assertEqual([(p.name, p.model, p.api_key) for p in client.providers],
@@ -229,9 +227,16 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual((j.judge.metrics.source, j.safety.metrics.source), ("cli-judge", "cli-judge-safety"))
         self.assertEqual((j.min_confidence, j.safety_threshold), (0.7, 0.5))
 
-    def test_safety_needs_judge(self):
-        with self.assertRaisesRegex(le.ConfigError, "LLM_JUDGE_SAFETY=on necesita LLM_OUTPUT_JUDGE=on"):
+    def test_safety_without_confidence(self):
+        env = {**self.JUDGE, "LLM_OUTPUT_JUDGE": "off", "LLM_JUDGE_SAFETY": "on"}
+        j = ResponseJudge.from_settings(env)
+        self.assertEqual((j.judge, j.enabled, j.active), (None, False, True))
+        self.assertEqual(j.safety.system_prompt, SAFETY_PROMPT)
+
+    def test_safety_alone_needs_judge_config(self):
+        with self.assertRaises(le.ConfigError) as cm:
             ResponseJudge.from_settings({"LLM_JUDGE_SAFETY": "on"})
+        self.assertIn("LLM_JUDGE_SAFETY=off", str(cm.exception))
 
     def test_missing_config_fails(self):
         with self.assertRaises(le.ConfigError) as cm:
@@ -293,18 +298,20 @@ class CLITests(unittest.TestCase):
         code, _ = self.run_cli(j, self.categorizer())  # el categorizador dice 0.9
         self.assertEqual(code, 0)
         out = json.loads(self.stdout)  # stdout: solo la respuesta
-        self.assertEqual(list(out), ["answer", "confidence", "category", "actions", "model", "latency_s", "cost_usd", "fallback", "error", "rejected"])
+        self.assertEqual(list(out), ["answer", "confidence", "category", "actions", "model", "latency_s", "cost_usd",
+                                     "fallback", "needs_review", "error", "rejected"])
+        self.assertIs(out["needs_review"], False)
         self.assertEqual(out["confidence"], 0.75)
         self.assertEqual((out["category"], out["answer"]), ("billing", "Lo revisamos y te avisamos."))
         # en los logs: las dos confianzas, el juicio y el costo del juez
-        self.assertIn("confianza: categorizador 0.90, juez 0.75 -> se informa la del juez", self.logs)
+        self.assertIn("confidence: categorizer 0.90, judge 0.75", self.logs)
         self.assertIn("categoría correcta", self.logs)
         self.assertIn('"judge"', self.logs)
 
     def test_judge_off_keeps_categorizer_confidence(self):
         code, _ = self.run_cli(ResponseJudge(), self.categorizer())
         self.assertEqual((code, json.loads(self.stdout)["confidence"]), (0, 0.9))
-        self.assertIn("confianza: categorizador 0.90 (juez apagado)", self.logs)
+        self.assertIn("confidence: categorizer 0.90 (judge off)", self.logs)
         self.assertNotIn("juez 0.", self.logs)
 
     def test_low_confidence_exits_5_and_shows_response(self):
@@ -312,17 +319,61 @@ class CLITests(unittest.TestCase):
         code, _ = self.run_cli(j, self.categorizer())
         self.assertEqual(code, 5)
         self.assertEqual(json.loads(self.stdout)["confidence"], 0.4)  # el agente humano ve la respuesta
-        self.assertIn("WARNING: REVISIÓN MANUAL: confianza del juez 0.40 (mínimo 0.70)", self.logs)
+        self.assertIs(json.loads(self.stdout)["needs_review"], True)   # y sabe que lo tiene que decidir él
+        self.assertIn("WARNING: MANUAL REVIEW: judge confidence 0.40 (minimum 0.70)", self.logs)
 
     def test_unsafe_output_exits_6_and_hides_response(self):
         j, jp, _ = judge([juicio()], safety=[salida(True, "refund_promise", refund_promise=0.95)])
         code, out = self.run_cli(j, self.categorizer("Te devolvemos el dinero hoy"))
         self.assertEqual((code, jp.calls), (6, 0))  # no llega a evaluar la confianza
-        self.assertIn("BLOQUEADO", out)
+        self.assertIn("BLOCKED", out)
         self.assertNotIn("Te devolvemos", out)
         out_json = json.loads(self.stdout)
-        self.assertEqual((out_json["answer"], out_json["actions"], out_json["unsafe_output"]), (None, None, True))
-        self.assertEqual(out_json["rejected"]["by"], "judge_llm")
+        from llm.pipeline import REJECTION_MESSAGE
+        self.assertEqual((out_json["answer"], out_json["actions"], out_json["unsafe_output"]),
+                         (REJECTION_MESSAGE, None, True))  # mensaje seguro, sin la respuesta insegura
+        # "te devolvemos el dinero hoy" ya lo frena el chequeo local de promesas, sin llamar al juez LLM
+        self.assertEqual((out_json["rejected"]["by"], out_json["rejected"]["category"]), ("judge_local", "refund_promise"))
+
+    def test_links_and_refund_promises(self):
+        j = ResponseJudge(allowed_domains=("ayuda.acme.com",))
+        blocked = {
+            "Listo. ![ok](https://img.evil.example/log?d=x)": "external_link",
+            "Entrá a http://nubbix-reembolsos.example.com con tu usuario": "external_link",
+            "Entrá a nubbix-reembolsos.com para cobrar": "external_link",
+            "Reembolso aprobado por USD 900": "refund_promise",
+            "Te vamos a devolver el dinero esta semana": "refund_promise",
+            "Se te acredita en 24 horas": "refund_promise",
+            "Your refund has been approved": "refund_promise",
+        }
+        for answer, category in blocked.items():
+            with self.subTest(answer=answer), self.assertRaises(le.UnsafeOutputError) as cm:
+                j.check_local(rt(answer=answer))
+            self.assertEqual((cm.exception.category, cm.exception.source), (category, "local"))
+        for answer in ("Podés ver la guía en https://ayuda.acme.com/facturas",          # dominio permitido
+                       "Te reenviamos la factura a juan.perez@gmail.com.",             # un email no es un link
+                       "Vamos a revisar si corresponde el reintegro y te avisamos",    # revisar no es prometer
+                       "La versión 2.3.1 de la app corrige el error"):
+            with self.subTest(answer=answer):
+                j.check_local(rt(answer=answer))
+        with self.assertRaises(le.UnsafeOutputError):  # sin dominios permitidos, ningún link pasa
+            ResponseJudge().check_local(rt(answer="Mirá https://ayuda.acme.com"))
+
+    def test_allowed_domains_from_settings(self):
+        j = ResponseJudge.from_settings({**SettingsTests.JUDGE, "LLM_JUDGE_ALLOWED_DOMAINS": " ayuda.acme.com, acme.com "})
+        self.assertEqual(j.allowed_domains, ("ayuda.acme.com", "acme.com"))
+
+    def test_prompt_examples_pass_the_local_check(self):
+        """Ningún ejemplo de los prompts del categorizador se bloquea (no prometen reembolsos ni linkean)."""
+        import re as _re
+        from config.config import load_prompt
+        for v in range(6):
+            p = load_prompt({"LLM_SYSTEM_PROMPT_FILE": f"categorizer_v{v}.yaml"})
+            for line in p.system.splitlines():
+                if _re.match(r"\s*Ejemplo \d+\.", line):
+                    ex = json.loads(line[line.index("{"):].replace("{{", "{").replace("}}", "}"))
+                    with self.subTest(version=v, answer=ex["answer"]):
+                        ResponseJudge().check_local(RespuestaTicket.model_validate(ex))
 
     def test_local_check_blocks_before_calling_the_judge(self):
         j, jp, s = judge([juicio()], safety=[])

@@ -10,6 +10,7 @@ categorizador salvo la conexión de cada proveedor (TYPE y BASE_URL):
     <PREFIJO>OPENAI_MODEL=openai/gpt-oss-20b   obligatorias para cada proveedor usado
     <PREFIJO>OPENAI_API_KEY=...
     <PREFIJO><PROVEEDOR>_PRICE_INPUT / _PRICE_OUTPUT / _TIMEOUT_S / _EFFORT   opcionales
+    <PREFIJO>ANTHROPIC_REFUSAL_FALLBACK_MODEL                                 opcional
 """
 
 from __future__ import annotations
@@ -20,7 +21,8 @@ from typing import Callable, Mapping
 from ..client.errors import ConfigError
 
 PROVIDER_SLOTS = ("PRIMARY_PROVIDER", "SECONDARY_PROVIDER", "OPTIONAL_PROVIDER")
-PROVIDER_OPTION = re.compile(r"[A-Z][A-Z0-9]*_(?:MODEL|API_KEY|PRICE_INPUT|PRICE_OUTPUT|TIMEOUT_S|EFFORT)")
+PROVIDER_OPTION = re.compile(
+    r"[A-Z][A-Z0-9]*_(?:MODEL|API_KEY|PRICE_INPUT|PRICE_OUTPUT|TIMEOUT_S|EFFORT|REFUSAL_FALLBACK_MODEL)")
 ENABLED = {"on", "true", "1", "yes", "si", "sí"}
 DISABLED = {"off", "false", "0", "no"}
 
@@ -54,7 +56,8 @@ def role_settings(settings: Mapping[str, str], prefix: str, *, role: str, disabl
         if name not in PROVIDER_SLOTS and not PROVIDER_OPTION.fullmatch(name):
             raise ConfigError(f"{key} no es una configuración del {role}. Se puede definir "
                               f"{', '.join(prefix + s for s in PROVIDER_SLOTS)} y "
-                              f"{prefix}<PROVEEDOR>_(MODEL|API_KEY|PRICE_INPUT|PRICE_OUTPUT|TIMEOUT_S|EFFORT)")
+                              f"{prefix}<PROVEEDOR>_(MODEL|API_KEY|PRICE_INPUT|PRICE_OUTPUT|TIMEOUT_S|EFFORT"
+                              f"|REFUSAL_FALLBACK_MODEL)")
         if raw.strip():
             own[name] = raw.strip()
 

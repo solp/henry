@@ -15,9 +15,9 @@ import threading
 from pathlib import Path
 from typing import Callable
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[3]  # src/llm/metrics/metrics.py -> project/
 METRICS_FILE_KEY = "LLM_METRICS_FILE"
-DEFAULT_METRICS_FILE = "metrics/result.jsonl"
+DEFAULT_METRICS_FILE = "src/llm/metrics/result.jsonl"
 DISABLED_VALUES = {"off", "none", "false", "0"}
 
 MetricsSink = Callable[[dict], None]

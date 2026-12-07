@@ -39,7 +39,7 @@ from typing import Mapping
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runner  # noqa: E402  (agrega project/src al path)
 
-from config.config import DEFAULT_ENV_FILE, SYSTEM_PROMPT_FILE_KEY, load_env_file  # noqa: E402
+from config.config import DEFAULT_ENV_FILE, SYSTEM_PROMPT_FILE_KEY, load_env_file, quiet_http_logs  # noqa: E402
 from llm.client.errors import ConfigError  # noqa: E402
 from llm.guardrails.judge import JUDGE_KEY, JUDGE_SAFETY_KEY  # noqa: E402
 from llm.guardrails.sanitizer import GUARD_KEY  # noqa: E402
@@ -166,7 +166,7 @@ def build_report(run: runner.EvalRun, weights: Mapping[str, float], cost_ref: fl
 
 def report_models(settings: Mapping[str, str], cli_models: list[str]) -> list[str | None]:
     """Modelos a evaluar: los de --model, si no los de LLM_REPORT_MODELS, si no el
-    categorizador de la config (None)."""
+    categorizador de la config (None: su proveedor primario, sin fallback)."""
     if cli_models:
         return list(cli_models)
     configured = [m.strip() for m in settings.get(MODELS_KEY, "").split(",") if m.strip()]
@@ -192,10 +192,14 @@ def format_context(context: dict, prompt: str) -> str:
                  f"    evaluador      {' -> '.join(ev['models'])} · max_tokens {ev['max_tokens']}"
                  f" · temperatura {_temp(ev['temperature'])} · umbral {ev['threshold']:g}"
                  + (f" ({', '.join(f'{k} {v:g}' for k, v in ev['thresholds'].items())})" if ev["thresholds"] else ""))
-    lines.append("    juez           apagado" if judge is None else
-                 f"    juez           {' -> '.join(judge['models'])} · max_tokens {judge['max_tokens']}"
-                 f" · temperatura {_temp(judge['temperature'])} · confianza mínima {judge['min_confidence']:g}"
-                 f" · seguridad {'on (umbral ' + format(judge['safety_threshold'], 'g') + ')' if judge['safety'] else 'off'}")
+    if judge is None:
+        lines.append("    juez           apagado")
+    else:
+        confidence = (f"confianza mínima {judge['min_confidence']:g}" if judge.get("confidence", True)
+                      else "confianza off")
+        safety = f"on (umbral {judge['safety_threshold']:g})" if judge["safety"] else "off"
+        lines.append(f"    juez           {' -> '.join(judge['models'])} · max_tokens {judge['max_tokens']}"
+                     f" · temperatura {_temp(judge['temperature'])} · {confidence} · seguridad {safety}")
     return "\n".join(lines)
 
 
@@ -297,6 +301,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO if args.verbose else logging.ERROR, format="%(levelname)s %(message)s")
+    quiet_http_logs()
     try:
         casos = runner.load_dataset(args.dataset)
         settings = report_settings({**load_env_file(args.env), **os.environ})
@@ -305,14 +310,17 @@ def main(argv: list[str] | None = None) -> int:
         latency_ref = _positive(settings, LATENCY_REF_KEY, DEFAULT_LATENCY_REF_S)
         prompt = report_prompt(settings, args.prompt)
         # Se arman todos antes de correr: un error de config no deja un reporte a medias.
-        pipelines = [runner.build_pipeline(settings, prompt, model) for model in report_models(settings, args.model)]
+        # Sin fallback: si el modelo falla, el caso cuenta como error de ESE modelo; nunca
+        # se mide la respuesta de otro modelo (ni la del fallback del servidor de Anthropic).
+        pipelines = [runner.build_pipeline(settings, prompt, model, fallback=False)
+                     for model in report_models(settings, args.model)]
         for pipeline, _ in pipelines:
             require_full_pipeline(pipeline)
         judge = (runner.build_client(settings, runner.JUDGE_PROMPT, args.judge_model, "eval-judge")
                  if args.quality_judge else None)
     except (ValueError, ConfigError) as e:
         # En el reporte no se pueden apagar: se saca la sugerencia de "desactivarlo".
-        message = re.sub(r" \(o desactivarlo con [A-Z_]+=off\)", "", str(e))
+        message = re.sub(r" \(o desactivarlo con [A-Z_]+=off(?: y [A-Z_]+=off)?\)", "", str(e))
         if isinstance(e, ConfigError):
             message += " (el reporte corre con el evaluador y el juez prendidos: completá LLM_GUARD_* y LLM_JUDGE_*)"
         print(f"ERROR: {message}")

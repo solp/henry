@@ -208,6 +208,36 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("max_tokens 1024 · temperatura la del proveedor", text)
         self.assertIn("seguridad on", text)
 
+    def test_report_runs_without_fallback(self):
+        """El reporter mide SOLO el modelo configurado: primario forzado, sin fallback del
+        servidor de Anthropic y sin modelo de respaldo ante un rechazo."""
+        from config.config import load_env_file
+        env = load_env_file(ROOT / "src" / "config" / ".env.example")
+        keys = {k: "k" for k in env if k.endswith("_API_KEY")}
+        full = {**env, **keys, "LLM_METRICS_FILE": "off", "ANTHROPIC_SERVER_FALLBACKS": "true",
+                "ANTHROPIC_REFUSAL_FALLBACK_MODEL": "claude-sonnet-5-5"}
+        with_fb, forced = runner.build_pipeline(full, "categorizer_v5.yaml", None)
+        self.assertIsNone(forced)
+        self.assertEqual(with_fb.client.primary.options["refusal_fallback_model"], "claude-sonnet-5-5")
+
+        captured = []
+        real = runner.build_pipeline
+        with mock.patch.object(runner, "build_pipeline",
+                               side_effect=lambda *a, **kw: captured.append(kw) or real(*a, **kw)), \
+                mock.patch.object(runner, "run_eval", side_effect=RuntimeError("stop")), \
+                mock.patch.object(reporter, "load_env_file", return_value=full), \
+                mock.patch.dict("os.environ", {}, clear=True):
+            with self.assertRaises(RuntimeError):
+                reporter.main(["--limit", "1"])
+        self.assertEqual(captured, [{"fallback": False}])
+
+        pipeline, provider = runner.build_pipeline(full, "categorizer_v5.yaml", None, fallback=False)
+        self.assertEqual(provider, full["LLM_PRIMARY_PROVIDER"])
+        anthropic = next(p for p in pipeline.client.providers if p.name == "anthropic")
+        self.assertFalse(anthropic.options["server_fallbacks"])
+        self.assertNotIn("refusal_fallback_model", anthropic.options)
+        self.assertIn("(sin fallback)", reporter.format_context(pipeline.context(provider), "v5"))
+
 
 class MainTests(unittest.TestCase):
     def pipeline(self, answers, errors=(), *, full=True):

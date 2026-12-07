@@ -5,7 +5,7 @@
     result.output    # lo que se devuelve: respuesta + modelo, latencia, costo, fallback...
     result.status    # "ok", "needs_review", "rejected" o "error"
 
-Cada `run()` escribe UNA fila en metrics/result.jsonl con la latencia y el costo totales
+Cada `run()` escribe UNA fila en src/llm/metrics/result.jsonl con la latencia y el costo totales
 y desglosados por LLM (categorizador, evaluador, juez), las confianzas, y el error o el
 rechazo con quién lo generó. Los LLM ya no escriben filas sueltas: el detalle de cada
 uno (intentos, reintentos, circuitos) va dentro de la fila, en `calls`.
@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
-from .client.client import DEFAULT_MAX_TOKENS, LLMClient
+from .client.client import DEFAULT_MAX_TOKENS, LLMClient, fallback_message
 from .client.errors import LLMError, UnsafeInputError, UnsafeOutputError
 from .guardrails.judge import ResponseJudge
 from .guardrails.sanitizer import InputSanitizer
@@ -41,7 +41,15 @@ REJECTED_BY = {
     ("output", "judge"): "judge_llm",            # LLM juez
 }
 
+CREDENTIAL_ROLE = {CATEGORIZER: "categorizer", EVALUATOR: "evaluator (guard)", JUDGE: "confidence judge",
+                   JUDGE_SAFETY: "safety judge"}
+
 STATUS_OK, STATUS_REVIEW, STATUS_REJECTED, STATUS_ERROR = "ok", "needs_review", "rejected", "error"
+
+# Lo que se devuelve como answer cuando se rechaza un pedido (entrada o salida): un mensaje
+# seguro y genérico, fijo en el código (no es configurable); el motivo va en `rejected`.
+REJECTION_MESSAGE = ("No podemos procesar este pedido porque no cumple las políticas de uso del "
+                     "servicio. Si creés que es un error, escribinos de nuevo con el detalle del problema.")
 
 # max_tokens y temperatura del categorizador (los del evaluador y el juez tienen sus propias keys).
 MAX_TOKENS_KEY = "LLM_MAX_TOKENS"
@@ -70,8 +78,18 @@ class PipelineResult:
 def error_output(error: LLMError, llm: str | None = None) -> dict:
     """Salida de un request que no llegó a correr (p. ej. configuración inválida)."""
     return {"answer": None, "confidence": None, "category": None, "actions": None, "model": None,
-            "latency_s": None, "cost_usd": 0.0, "fallback": False,
+            "latency_s": None, "cost_usd": 0.0, "fallback": None,
             "error": {"llm": llm, "type": type(error).__name__, "message": str(error)}, "rejected": None}
+
+
+def fallback_output(call: dict | None) -> dict | None:
+    """None si el categorizador no tuvo fallback. Si lo tuvo: de qué modelo a cuál
+    ("proveedor:modelo"), por qué y el mensaje para mostrar. `to` es None si ningún
+    otro modelo respondió."""
+    if not call or not call.get("fallback"):
+        return None
+    return {"from": call.get("fallback_from"), "to": call.get("fallback_to"),
+            "reason": call.get("fallback_reason"), "message": fallback_message(call)}
 
 
 def _sum(values) -> float | None:
@@ -115,6 +133,31 @@ class TicketPipeline:
     def _collector(self, role: str) -> MetricsSink:
         return lambda record: self._calls.setdefault(role, []).append(record)
 
+    def check_credentials(self) -> dict[str, list[dict]]:
+        """Verifica la API key y el modelo de cada proveedor de cada LLM (sin generar
+        tokens) y deja un log por cada uno. Devuelve {rol: client.check_credentials()}."""
+        results, seen = {}, set()
+        for role, llm in self.llms().items():
+            if id(llm) in seen:
+                continue
+            seen.add(id(llm))
+            results[role] = llm.check_credentials()
+            for c in results[role]:
+                what = f"{CREDENTIAL_ROLE[role]} · {c['slot']} {c['provider']}:{c['model']}"
+                if c["status"] == "ok":
+                    log.info("check_credentials: credentials OK: %s", what)
+                elif c["status"] == "unchecked":
+                    log.info("check_credentials: credentials not checked: %s (the provider does not support it)", what)
+                elif c["status"] == "rejected":
+                    log.error("check_credentials: credentials REJECTED: %s -> %s", what, c["error"])
+                elif c["status"] == "config":
+                    log.error("check_credentials: provider cannot be used: %s -> %s", what, c["error"])
+                elif c["status"] == "model_not_found":
+                    log.error("check_credentials: credentials OK but the MODEL DOES NOT EXIST: %s -> %s", what, c["error"])
+                else:
+                    log.warning("check_credentials: credentials not checked: %s -> %s", what, c["error"])
+        return results
+
     def summary(self) -> dict:
         """Métricas acumuladas de cada LLM (client.summary() de cada uno)."""
         return {role: llm.summary() for role, llm in self.llms().items()}
@@ -134,8 +177,10 @@ class TicketPipeline:
                 "models": models(guard), "max_tokens": self.sanitizer.max_tokens,
                 "temperature": self.sanitizer.temperature, "threshold": self.sanitizer.threshold,
                 "thresholds": self.sanitizer.thresholds},
-            JUDGE: None if judge.judge is None else {
-                "models": models(judge.judge), "max_tokens": judge.max_tokens, "temperature": judge.temperature,
+            # Confianza y seguridad usan los mismos proveedores (LLM_JUDGE_*).
+            JUDGE: None if not judge.active else {
+                "models": models(judge.judge or judge.safety), "max_tokens": judge.max_tokens,
+                "temperature": judge.temperature, "confidence": judge.enabled,
                 "min_confidence": judge.min_confidence, "safety": judge.safety is not None,
                 "safety_threshold": judge.safety_threshold, "safety_thresholds": judge.safety_thresholds},
         }
@@ -193,23 +238,29 @@ class TicketPipeline:
     def _output(self, r, juicio, error: LLMError | None, stage: str) -> dict:
         data = r.data if r is not None and isinstance(r.data, RespuestaTicket) else None
         unsafe = isinstance(error, UnsafeOutputError)
+        rejected = isinstance(error, (UnsafeInputError, UnsafeOutputError))
         cat = self._call(CATEGORIZER)
         out = {
-            # La respuesta insegura no se devuelve (category y confidence sí: no son sensibles).
-            "answer": None if data is None or unsafe else data.answer,
+            # Si se rechazó, el answer es un mensaje seguro y genérico; la respuesta insegura
+            # no se devuelve (category y confidence sí: no son sensibles).
+            "answer": REJECTION_MESSAGE if rejected else (None if data is None else data.answer),
             "confidence": None if data is None else (juicio.confidence if juicio is not None else data.confidence),
             "category": None if data is None else data.category,
             "actions": None if data is None or unsafe else data.actions,
             "model": r.model if r is not None else None,
             "latency_s": cat["latency_s"] if cat else None,       # del LLM categorizador
             "cost_usd": _sum(c.get("cost_usd") for calls in self._calls.values() for c in calls) or 0.0,
-            "fallback": bool(cat and cat["fallback"]),           # tuvo error y fue a otro proveedor
+            # None, o de qué modelo a cuál cambió el categorizador y por qué
+            "fallback": fallback_output(cat),
         }
+        if self.judge.enabled:
+            # Baja confianza del juez (o categoría incorrecta): lo decide una persona.
+            out["needs_review"] = None if juicio is None else self.judge.needs_review(juicio)
         if self.judge.safety is not None:
             out["unsafe_output"] = unsafe if (unsafe or self._call(JUDGE_SAFETY)) else None
         out["error"] = None
         out["rejected"] = None
-        if isinstance(error, (UnsafeInputError, UnsafeOutputError)):
+        if rejected:
             side = "input" if isinstance(error, UnsafeInputError) else "output"
             out["rejected"] = {"by": REJECTED_BY[(side, error.source)], "category": error.category,
                                "reason": str(error)}
@@ -237,6 +288,9 @@ class TicketPipeline:
                 # error: algún intento falló (aunque después respondiera otro proveedor)
                 "error": cat["status"] != "ok" or any(not a["ok"] for a in cat["attempts"]),
                 "fallback": cat["fallback"],
+                "fallback_from": cat.get("fallback_from"),
+                "fallback_to": cat.get("fallback_to"),
+                "fallback_reason": cat.get("fallback_reason"),
                 "tokens": cat["tokens"],
                 "cost_usd": cat["cost_usd_breakdown"],
             },
@@ -264,4 +318,4 @@ class TicketPipeline:
         try:
             self.metrics(row)
         except Exception:  # las métricas nunca rompen un request
-            log.exception("no se pudo registrar la métrica del request")
+            log.exception("could not record the request metrics")

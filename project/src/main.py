@@ -16,12 +16,13 @@ import json
 import logging
 import os
 
-from config.config import DEFAULT_ENV_FILE, load_env_file
+from config.config import DEFAULT_ENV_FILE, load_env_file, quiet_http_logs
 from llm.client.client import DEFAULT_MAX_TOKENS, LLMClient  # noqa: F401  (los tests lo reemplazan)
 from llm.client.errors import (AllProvidersFailedError, ConfigError, InvalidJSONResponseError, LLMError,
                                UnsafeOutputError)
 from llm.guardrails.judge import ResponseJudge  # noqa: F401  (los tests lo reemplazan)
 from llm.guardrails.sanitizer import InputSanitizer  # noqa: F401  (los tests lo reemplazan)
+from llm.guardrails.role_settings import switch
 from llm.guardrails.schemas import CATEGORIAS
 from llm.metrics import DEFAULT_METRICS_FILE, METRICS_FILE_KEY
 from llm.pipeline import STATUS_ERROR, STATUS_REJECTED, STATUS_REVIEW, TicketPipeline, error_output
@@ -39,6 +40,8 @@ EXIT_UNSAFE_OUTPUT = 6      # la respuesta se bloqueó por seguridad: no se mues
 DEFAULT_EMPRESA = "EMPRESA_SOL"  # se puede cambiar con --var empresa=...
 
 log = logging.getLogger("llm.cli")
+
+CHECK_CREDENTIALS_KEY = "LLM_CHECK_CREDENTIALS"   # on (default): verificar keys y modelos al arrancar
 
 
 def emit(output: dict) -> None:
@@ -77,22 +80,34 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("falta la prioridad: enviarla con --var prioridad=VALOR")
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    quiet_http_logs()
 
     # Configuración: el .env como base; las variables exportadas en la shell lo pisan.
     settings = {**load_env_file(args.env_file), **os.environ}
 
-    # Cada ejecución deja una línea en metrics/result.jsonl (LLM_METRICS_FILE=off lo desactiva).
+    # Cada ejecución deja una línea en src/llm/metrics/result.jsonl (LLM_METRICS_FILE=off lo desactiva).
     settings.setdefault(METRICS_FILE_KEY, DEFAULT_METRICS_FILE)
 
     try:
         # Categorizador, evaluador del texto del usuario (LLM_INPUT_GUARD) y juez de la
         # respuesta (LLM_OUTPUT_JUDGE / LLM_JUDGE_SAFETY).
         pipeline = TicketPipeline.from_settings(settings, source="cli")
-        if pipeline.judge.enabled and args.stream:
+        if pipeline.judge.active and args.stream:
             # En streaming el texto se muestra mientras llega: el juez no podría frenarlo.
-            raise ConfigError("--stream no se puede usar con el juez prendido (LLM_OUTPUT_JUDGE=on)")
+            raise ConfigError("--stream no se puede usar con el juez prendido "
+                              "(LLM_OUTPUT_JUDGE=on o LLM_JUDGE_SAFETY=on)")
     except ConfigError as e:
-        log.error("configuración inválida: %s", e)
+        log.error("configuration error: %s", e)
+        emit(error_output(e))
+        return EXIT_CONFIG_ERROR
+
+    # Un log por modelo: si el proveedor acepta su API key y conoce el modelo (sin gastar
+    # tokens). Solo informa: un modelo rechazado no corta el request (puede haber fallback).
+    try:
+        if switch(settings, CHECK_CREDENTIALS_KEY, default=True):
+            pipeline.check_credentials()
+    except ConfigError as e:
+        log.error("configuration error: %s", e)
         emit(error_output(e))
         return EXIT_CONFIG_ERROR
 
@@ -107,36 +122,38 @@ def main(argv: list[str] | None = None) -> int:
         print()
     out = result.output
 
-    log.info("resumen:\n%s", json.dumps(pipeline.summary(), indent=2, ensure_ascii=False))
+    log.info("result:\n%s", json.dumps(pipeline.summary(), indent=2, ensure_ascii=False))
     if out["model"]:
-        log.info("--- %s / %s (%.3f s, total del request $%.6f%s) ---", result.metrics["provider"], out["model"],
-                 out["latency_s"], out["cost_usd"], ", con fallback" if out["fallback"] else "")
+        log.info("--- provider: %s / model: %s (%.3f s, request_total $%.6f) ---", result.metrics["provider"], out["model"],
+                 out["latency_s"], out["cost_usd"])
+    if out["fallback"]:
+        log.warning("%s", out["fallback"]["message"])
     confidence = result.metrics["confidence"]
     if confidence["categorizer"] is not None:
         if result.juicio is None:
-            log.info("confianza: categorizador %.2f (juez apagado)", confidence["categorizer"])
+            log.info("confidence: categorizer %.2f (judge off)", confidence["categorizer"])
         else:
-            log.info("confianza: categorizador %.2f, juez %.2f -> se informa la del juez",
+            log.info("confidence: categorizer %.2f, judge %.2f",
                      confidence["categorizer"], confidence["judge"])
-            log.info("juez: %s", json.dumps(result.juicio.model_dump(), ensure_ascii=False))
+            log.info("confidence: judge %s", json.dumps(result.juicio.model_dump(), ensure_ascii=False))
 
     if args.stream:   # el texto ya salió por stdout; el resto va a los logs
-        log.info("salida: %s", json.dumps(out, ensure_ascii=False))
+        log.info("output: %s", json.dumps(out, ensure_ascii=False))
     else:
         emit(out)
 
     if result.status == STATUS_REJECTED:
         rejected = out["rejected"]
-        side = "BLOQUEADO" if isinstance(result.error, UnsafeOutputError) else "RECHAZADO"
-        log.warning("%s por %s: %s", side, rejected["by"], rejected["reason"])
+        side = "BLOCKED" if isinstance(result.error, UnsafeOutputError) else "REJECTED"
+        log.warning("%s by %s: %s", side, rejected["by"], rejected["reason"])
         return EXIT_UNSAFE_OUTPUT if isinstance(result.error, UnsafeOutputError) else EXIT_UNSAFE_INPUT
     if result.status == STATUS_ERROR:
-        log.error("en el LLM %s: %s", out["error"]["llm"], result.error)
+        log.error("LLM error %s: %s", out["error"]["llm"], result.error)
         return exit_code(result.error)
     if result.status == STATUS_REVIEW:
-        log.warning("REVISIÓN MANUAL: confianza del juez %.2f (mínimo %.2f), categoría %s",
+        log.warning("MANUAL REVIEW: judge confidence %.2f (minimum %.2f), category %s",
                     result.juicio.confidence, pipeline.judge.min_confidence,
-                    "ok" if result.juicio.category_ok else "incorrecta")
+                    "ok" if result.juicio.category_ok else "wrong")
         return EXIT_NEEDS_REVIEW
     return EXIT_OK
 

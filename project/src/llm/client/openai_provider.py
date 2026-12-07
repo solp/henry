@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from .errors import (AuthError, ConfigError, LLMTimeoutError, ProviderUnavailableError,
+from .errors import (AuthError, BadRequestError, ConfigError, LLMTimeoutError, ProviderUnavailableError,
                      RefusalError, http_errors, map_sdk_error)
 from .provider import GROQ_BASE_URL, LLMProvider, RawCompletion, StreamChunk, Usage
 
@@ -29,6 +29,19 @@ class OpenAIProvider(LLMProvider):
             self._client = openai.OpenAI(base_url=base_url, api_key=self.api_key,
                                          timeout=self.timeout_s, max_retries=0)
         return self._client
+
+    def check_credentials(self) -> None:
+        # GET {base_url}/models (OpenAI, Groq y compatibles): no consume tokens. Se usa la
+        # lista y no /models/{modelo} porque el SDK codifica la "/" de nombres como
+        # "openai/gpt-oss-120b" y Groq responde 404 aunque el modelo exista.
+        client = self._get_client()
+        try:
+            ids = {m.id for m in client.models.list()}
+        except self._sdk.APIError as e:
+            raise map_sdk_error(self._sdk, e, self.name) from e
+        if self.model not in ids and f"models/{self.model}" not in ids:   # Gemini lista "models/<id>"
+            raise BadRequestError(f"el modelo {self.model} no está en la lista de modelos de la API "
+                                  f"(o la key no tiene acceso)", provider=self.name, status_code=404)
 
     def _request(self, prompt, system, max_tokens, temperature) -> dict:
         messages = [{"role": "system", "content": system}] if system else []
@@ -101,7 +114,7 @@ class OpenAIProvider(LLMProvider):
         if stop_reason is None:
             raise ProviderUnavailableError("el stream terminó sin finish_reason", provider=self.name)
         if usage is None:
-            log.warning("[%s] el stream no informó uso: el costo queda en 0", self.name)
+            log.warning("[%s] the stream reported no usage: cost set to 0", self.name)
         yield StreamChunk(completion=RawCompletion(
             text="".join(text),
             usage=usage_from_openai(usage),

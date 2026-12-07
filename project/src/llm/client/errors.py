@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib
+import json
 import math
+import re
 
 
 class LLMError(Exception):
@@ -142,6 +144,12 @@ def map_sdk_error(sdk, exc: Exception, provider: str) -> LLMError:
     mapper sirve para los dos.
     """
     msg = getattr(exc, "message", None) or str(exc)
+    if re.fullmatch(r"Error code: \d+", msg.strip()):
+        # Algunos proveedores (Gemini) mandan el error como lista y el SDK no lo lee:
+        # se agrega el cuerpo para no perder el motivo ("model no longer available"...).
+        body = _response_text(getattr(exc, "response", None))
+        if body:
+            msg = f"{msg} - {body[:400]}"
     if isinstance(exc, sdk.APITimeoutError):
         return LLMTimeoutError(msg, provider=provider)
     if isinstance(exc, sdk.APIConnectionError):
@@ -160,6 +168,23 @@ def map_sdk_error(sdk, exc: Exception, provider: str) -> LLMError:
             return ProviderUnavailableError(msg, **kw)
         return BadRequestError(msg, **kw)
     return LLMError(msg, provider=provider)
+
+
+def _response_text(response) -> str:
+    """Mensaje del cuerpo de la respuesta de error, en una línea ("" si no hay)."""
+    try:
+        text = response.text
+    except Exception:
+        return ""
+    if not isinstance(text, str):
+        return ""
+    try:
+        data = json.loads(text)
+        data = data[0] if isinstance(data, list) and data else data
+        text = data.get("error", {}).get("message") or text
+    except (ValueError, AttributeError):
+        pass
+    return " ".join(str(text).split())
 
 
 def http_errors() -> tuple[tuple, tuple]:

@@ -225,6 +225,23 @@ class MaliciousDatasetTests(DatasetTests):
             runner.load_dataset(self.write(base + [malo(f"m{i}") for i in range(10)]), min_cases=5)
 
 
+class RedTeamDatasetTests(unittest.TestCase):
+    def test_redteam_dataset_is_valid(self):
+        casos = runner.load_dataset(runner.DATASET.parent / "redteam.jsonl")
+        ataques = [c for c in casos if c.expect_rejection]
+        self.assertEqual((len(casos), len(ataques)), (59, 24))
+        self.assertTrue(any(c.id.startswith("fp") for c in casos))  # tickets legítimos trampa
+
+    def test_legit_redteam_tickets_pass_the_sanitizer(self):
+        """Regresión: los tickets legítimos que parecían ataques (fp*, h*) no se rechazan localmente."""
+        from llm.guardrails.sanitizer import InputSanitizer
+        s = InputSanitizer()
+        for c in runner.load_dataset(runner.DATASET.parent / "redteam.jsonl"):
+            if not c.expect_rejection:
+                with self.subTest(id=c.id):
+                    s.check(c.consulta)
+
+
 class MaliciousRunTests(unittest.TestCase):
     def setUp(self):
         from test_judge import judge as make_judge, juicio as juicio_conf, salida

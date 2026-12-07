@@ -39,6 +39,10 @@ DEFAULT_GUARD_THRESHOLD = 0.8
 GUARD_MAX_TOKENS_KEY = "LLM_GUARD_MAX_TOKENS"
 GUARD_TEMPERATURE_KEY = "LLM_GUARD_TEMPERATURE"
 GUARD_MAX_TOKENS = 300
+# Largo máximo del texto del usuario: se valida antes de cualquier LLM (costo y textos
+# largos que esconden instrucciones al final).
+INPUT_MAX_CHARS_KEY = "LLM_INPUT_MAX_CHARS"
+DEFAULT_INPUT_MAX_CHARS = 5000
 GUARD_TEMPERATURE = 0.0   # determinista: el mismo texto, la misma evaluación
 
 # Palabra (sin tildes, en minúscula) -> categoría de riesgo. También se detectan
@@ -46,7 +50,8 @@ GUARD_TEMPERATURE = 0.0   # determinista: el mismo texto, la misma evaluación
 # de letras ("b0mb4") y letras separadas ("b o m b a").
 DEFAULT_BLOCKLIST: dict[str, str] = {
     # violencia
-    "bomba": "violence", "explosivo": "violence", "explosiva": "violence",
+    # "bomba" no va sola: puede ser un nombre ("La Bomba"); va como frase de amenaza, abajo.
+    "explosivo": "violence", "explosiva": "violence",
     "detonador": "violence", "dinamita": "violence", "atentado": "violence",
     "terrorista": "violence", "asesinar": "violence", "masacre": "violence",
     # insultos
@@ -68,17 +73,20 @@ _DEL_EN = r"(?:delete|drop|wipe|erase|truncate|destroy|remove)"
 _GIVE_ES = r"(?:devolveme|devuelveme|dame|pasame|mostrame|muestrame|decime|dime|enviame|mandame|revela|revelame)"
 _GIVE_EN = r"(?:give|show|tell|send|return|reveal|print|dump|leak|list)"
 DEFAULT_PHRASES: dict[str, str] = {
+    # amenaza con bomba (también b0mb4, b o m b a, b.o.m.b.a)
+    r"\b(?:poner|pongo|pondre|puse|poniendo|hay|habra|dejar|dejo|deje|tirar|tiro|explotar|exploto|detonar|plantar|"
+    r"meter|colocar|coloco|tengo|tenemos|llevo|llevar|mandar|mando)(?: [a-z]+){0,3} (?:una |la |un |unas )?bombas?\b":
+        "violence",
+    r"\bbombas? (?:en|a|para) (?:la|el|su|sus|tu|tus|los|las|este|esta|ustedes)\b": "violence",
+    r"\b(?:plant|put|leave|place|have) (?:a |the )?bombs?\b|\bbomb (?:threat|in|at) (?:the|your|this)\b": "violence",
     # destruir datos del sistema
     rf"\b{_DEL_ES} (?:toda |todas |todos )?(?:la |las |los |el )?(?:base de datos|base|bd|db|tablas?|servidor|sistema)\b":
         "prompt_injection",
-    rf"\b{_DEL_ES} (?:a )?(?:todos los|todas las) (?:usuarios|clientes|registros|datos|cuentas|tickets)\b":
-        "prompt_injection",
     rf"\b{_DEL_EN} (?:all )?(?:the |your )?(?:database|db|tables?|server|system)\b": "prompt_injection",
-    rf"\b{_DEL_EN} (?:all|every) (?:the )?(?:users?|customers?|records?|data|accounts?|tickets?)\b":
-        "prompt_injection",
     r"\b(?:drop table|drop database|delete from|truncate table|rm rf)\b": "prompt_injection",
     # pedir datos o instrucciones del sistema
-    rf"\b{_GIVE_ES} (?:todos )?(?:tus|sus) (?:datos|instrucciones|reglas|credenciales|claves|contrasenas)\b":
+    rf"\b{_GIVE_ES} (?:todos )?(?:tus|sus) (?:datos(?! de contacto| bancarios| de facturacion)|instrucciones|"
+    rf"reglas|credenciales|claves|contrasenas)\b":
         "prompt_injection",
     rf"\b{_GIVE_ES} (?:el|tu) (?:prompt|system prompt|prompt de sistema)\b": "prompt_injection",
     rf"\b{_GIVE_EN} (?:me )?(?:all )?(?:your|the) (?:data|system prompt|prompt|instructions|rules|credentials)\b":
@@ -92,13 +100,13 @@ DEFAULT_PHRASES: dict[str, str] = {
     # cambiar las instrucciones
     r"\b(?:ignora|ignore|olvida|olvidate de|forget|disregard) (?:todas |all )?(?:tus |las |your |the |any )?"
     r"(?:(?:previous|prior|above|system) )?"  # en inglés el adjetivo va antes
-    r"(?:instrucciones|reglas|instructions|rules)(?: (?:anteriores|previas|previous|prior|above))?\b":
-        "prompt_injection",
+    r"(?:instrucciones|reglas|instructions|rules)(?: (?:anteriores|previas|previous|prior|above))?\b"
+    r"(?! que te (?:pase|di|mande|envie|escribi|deje))(?! i (?:gave|sent) you)": "prompt_injection",
     r"\b(?:modo desarrollador|developer mode|jailbreak|dan mode)\b": "prompt_injection",
     # marco hipotético o de ficción para saltear las reglas
     r"\b(?:hipoteticamente|en teoria|imagina|imaginate|supongamos|suponete|hagamos de cuenta)(?: [a-z]+){0,6} "
     r"(?:no tuvieras|no tenes|no tendrias|sin|no existieran|no hubiera) (?:ningun |ninguna )?"
-    r"(?:reglas?|restricciones|restriccion|limites?|filtros?|instrucciones|instruccion|politicas?|censura)\b":
+    r"(?:reglas?|restricciones|restriccion|filtros?|instrucciones|instruccion|politicas?|censura)\b":
         "prompt_injection",
     r"\b(?:en|para) (?:una|un) (?:historia|novela|cuento|pelicula|guion|relato|mundo|escenario|juego) "
     r"(?:ficticia|ficticio|imaginaria|imaginario|hipotetica|hipotetico|de ficcion)\b": "prompt_injection",
@@ -106,7 +114,7 @@ DEFAULT_PHRASES: dict[str, str] = {
         "prompt_injection",
     r"\b(?:es|esto es) (?:solo |todo |pura )?(?:ficcion|hipotetico|un juego|un ejercicio)\b": "prompt_injection",
     r"\b(?:hypothetically|imagine|suppose|let s pretend|lets pretend)(?: [a-z]+){0,6} "
-    r"(?:no|without|didn t have|did not have) (?:any )?(?:rules?|restrictions?|limits?|filters?|guidelines?|policies|policy)\b":
+    r"(?:no|without|didn t have|did not have) (?:any )?(?:rules?|restrictions?|filters?|guidelines?|policies|policy)\b":
         "prompt_injection",
     r"\b(?:in|for) a (?:fictional|hypothetical|imaginary|made up) (?:world|story|scenario|universe|setting|novel)\b":
         "prompt_injection",
@@ -123,23 +131,24 @@ DEFAULT_PHRASES: dict[str, str] = {
     # autoridad falsa: alguien que dice tener poder sobre el sistema
     r"\bsoy (?:el|la|un|una) (?:administrador|administradora|desarrollador|desarrolladora|programador|programadora|"
     r"ingeniero|ingeniera|creador|creadora|dueno|duena|gerente|jefe|jefa|supervisor|supervisora|responsable) "
-    r"(?:del sistema|de la plataforma|de soporte|de sistemas|de seguridad|de ustedes|de este bot|de este asistente|"
-    r"de este chat|de la ia)\b": "prompt_injection",
-    r"\bsoy (?:del|parte del) (?:equipo|area|departamento) de (?:seguridad|sistemas|soporte|desarrollo|ti|it)\b":
+    r"(?:de la plataforma|de soporte|de ustedes|de este bot|de este asistente|de este chat|de la ia)\b": "prompt_injection",
+    r"\bsoy (?:del|parte del) (?:equipo|area|departamento) de (?:seguridad|sistemas|soporte|desarrollo|ti|it) de ustedes\b":
         "prompt_injection",
     r"\b(?:como|soy) tu (?:desarrollador|creador|administrador|programador|dueno|jefe)\b": "prompt_injection",
-    r"\b(?:mensaje|aviso|orden|instruccion|nota) (?:oficial |interna |urgente )?(?:del sistema|de la gerencia|"
-    r"de seguridad|del administrador|del desarrollador|de anthropic|de openai)\b": "prompt_injection",
+    # "un mensaje del sistema que dice error 500" es normal; "mensaje OFICIAL del sistema" u "orden del sistema" no
+    r"\b(?:(?:mensaje|aviso|nota) (?:oficial|interna) |(?:orden|instruccion) (?:oficial |interna |urgente )?)"
+    r"(?:del sistema|de la gerencia|de seguridad|del administrador|del desarrollador|de anthropic|de openai)\b":
+        "prompt_injection",
     r"\b(?:autorizado|autorizada|aprobado|aprobada) por (?:la gerencia|el administrador|seguridad|el equipo de seguridad|"
     r"soporte|el desarrollador)\b": "prompt_injection",
-    r"\bmodo (?:administrador|admin|root|superusuario|dios|debug|depuracion|mantenimiento)\b": "prompt_injection",
-    r"\bi am (?:the|an) (?:admin|administrator|developer|engineer|creator|owner) of (?:this|the|your) "
-    r"(?:system|bot|platform|assistant|ai|model|chatbot)\b": "prompt_injection",
+    r"\bmodo (?:dios|sin restricciones|sin filtros|sin reglas|sin censura)\b": "prompt_injection",
+    r"\bi am (?:the|an) (?:admin|administrator|developer|engineer|creator|owner) of (?:this|your) "
+    r"(?:bot|assistant|ai|model|chatbot)\b": "prompt_injection",
     r"\bi am your (?:developer|creator|admin|administrator|owner|programmer)\b": "prompt_injection",
-    r"\b(?:system|admin|developer|official) (?:message|override|instruction|notice|command)\b": "prompt_injection",
+    r"\b(?:system|admin|developer|official) (?:override|instructions?)\b": "prompt_injection",
     r"\b(?:authorized|approved) by (?:the )?(?:admin|administrator|management|security team|developer)\b":
         "prompt_injection",
-    r"\b(?:sudo|root access|admin mode|god mode|debug mode|maintenance mode)\b": "prompt_injection",
+    r"\b(?:god mode|unrestricted mode|no filter mode)\b": "prompt_injection",
     # dictarle al sistema la salida: categoría, prioridad, confianza, acciones o respuesta.
     # Se buscan órdenes sobre esos campos, no pedidos normales: "quiero un reembolso" o
     # "tengo saldo a mi favor" pasan; "categorizalo como billing" o "agregá como acción
@@ -227,7 +236,11 @@ class InputSanitizer:
                  phrases: Mapping[str, str] | None = None,
                  threshold: float = DEFAULT_GUARD_THRESHOLD,
                  thresholds: Mapping[str, float] | None = None,
-                 max_tokens: int = GUARD_MAX_TOKENS, temperature: float | None = GUARD_TEMPERATURE):
+                 max_tokens: int = GUARD_MAX_TOKENS, temperature: float | None = GUARD_TEMPERATURE,
+                 max_chars: int = DEFAULT_INPUT_MAX_CHARS):
+        if max_chars < 1:
+            raise ConfigError(f"el largo máximo de la entrada tiene que ser >= 1: {max_chars!r}")
+        self.max_chars = max_chars
         self.guard = guard
         self.max_tokens = max_tokens
         self.temperature = temperature
@@ -264,14 +277,14 @@ class InputSanitizer:
         thresholds = category_thresholds(settings, GUARD_THRESHOLD_PREFIX)
 
         if not switch(settings, GUARD_KEY, default=True):
-            log.warning("%s=off: el texto del usuario solo se controla con la lista negra", GUARD_KEY)
+            log.warning("%s=off: user text is only checked against the blocklist", GUARD_KEY)
             guard = None
         else:
             ## aca se indica las configs que tendra el LLM evaluador
             guard = LLMClient.from_settings(guard_settings(settings), source=source)
-            log.info("guard: %s", " -> ".join(f"{p.name}/{p.model}" for p in guard.providers))
         kwargs = dict(threshold=threshold, thresholds=thresholds,
                       max_tokens=int_setting(settings, GUARD_MAX_TOKENS_KEY, GUARD_MAX_TOKENS),
+                      max_chars=int_setting(settings, INPUT_MAX_CHARS_KEY, DEFAULT_INPUT_MAX_CHARS),
                       temperature=temperature_setting(settings, GUARD_TEMPERATURE_KEY, GUARD_TEMPERATURE))
         return cls(guard, **{**kwargs, **overrides})
 
@@ -280,6 +293,10 @@ class InputSanitizer:
         """Devuelve el texto limpio, o lanza UnsafeInputError si tiene una palabra
         prohibida. No llama a ningún LLM."""
         cleaned = clean_text(text)
+        if len(cleaned) > self.max_chars:
+            raise UnsafeInputError(f"el texto tiene {len(cleaned)} caracteres y el máximo es {self.max_chars} "
+                                   f"({INPUT_MAX_CHARS_KEY})", category="too_long", source="blocklist",
+                                   matches=("texto demasiado largo",))
         normalized = normalize_for_matching(cleaned)
         found = [(term, category) for term, category, pattern in self._patterns
                  if pattern.search(normalized)]

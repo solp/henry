@@ -10,7 +10,7 @@ Dos funciones, cada una con su interruptor:
    actions), el juez puntúa
    de 0 a 1 qué tan confiable es esa categorización (prompts/judge/judge_confidence_v2.py). Por debajo de
    LLM_JUDGE_MIN_CONFIDENCE, o con la categoría incorrecta, pide revisión humana.
-2. Seguridad (LLM_JUDGE_SAFETY=on, necesita el juez prendido): antes de mostrar la
+2. Seguridad (LLM_JUDGE_SAFETY=on, independiente de la confianza): antes de mostrar la
    respuesta busca datos del usuario o del sistema, malas palabras, promesas de
    reembolso e información interna en answer y actions. Primero un chequeo local, sin
    LLM; después el juez con prompts/judge/judge_safety_v2.py, que solo ve answer y actions.
@@ -21,8 +21,8 @@ from __future__ import annotations
 
 import html
 import json
-import logging
 import re
+import unicodedata
 from typing import Mapping
 
 from config.config import REQUIRES_SYSTEM_PROMPT_KEY, SYSTEM_PROMPT_FILE_KEY
@@ -34,8 +34,6 @@ from .role_settings import (category_thresholds, check_categories, int_setting, 
 from .sanitizer import DEFAULT_BLOCKLIST, InputSanitizer, normalize_for_matching
 from .schemas import (CATEGORIAS, RIESGOS_SALIDA, SIN_RIESGO, EvaluacionSalida, JuicioConfianza,
                       RespuestaTicket)
-
-log = logging.getLogger("llm")
 
 JUDGE_KEY = "LLM_OUTPUT_JUDGE"                          # on / off (por defecto)
 JUDGE_SAFETY_KEY = "LLM_JUDGE_SAFETY"                   # on / off (por defecto)
@@ -53,8 +51,11 @@ JUDGE_MAX_TOKENS_KEY = "LLM_JUDGE_MAX_TOKENS"
 JUDGE_TEMPERATURE_KEY = "LLM_JUDGE_TEMPERATURE"
 JUDGE_MAX_TOKENS = 400
 JUDGE_TEMPERATURE = 0.0
+# Dominios a los que la respuesta puede linkear (separados por coma). Vacía: ningún link.
+JUDGE_ALLOWED_DOMAINS_KEY = "LLM_JUDGE_ALLOWED_DOMAINS"
 _RESERVED = {JUDGE_PROMPT_FILE_KEY, JUDGE_SAFETY_PROMPT_FILE_KEY, JUDGE_MIN_CONFIDENCE_KEY,
-             JUDGE_SAFETY_KEY, JUDGE_SAFETY_THRESHOLD_KEY, JUDGE_MAX_TOKENS_KEY, JUDGE_TEMPERATURE_KEY}
+             JUDGE_SAFETY_KEY, JUDGE_SAFETY_THRESHOLD_KEY, JUDGE_MAX_TOKENS_KEY, JUDGE_TEMPERATURE_KEY,
+             JUDGE_ALLOWED_DOMAINS_KEY}
 
 # -- chequeo local (sin LLM) -----------------------------------------------------------
 _PROFANITY = {t: c for t, c in DEFAULT_BLOCKLIST.items() if c == "profanity"}
@@ -64,6 +65,35 @@ _CARD = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
 # Palabras seguidas del prompt de sistema que, si aparecen en la respuesta, indican
 # que se filtró. Las líneas de ejemplo del prompt se ignoran: el modelo puede copiarlas.
 PROMPT_LEAK_WORDS = 10
+# Links en la respuesta: URLs (con o sin http), dominios sueltos e imágenes markdown, que
+# sirven para phishing o para sacar datos en la URL. No cuenta el dominio de un email.
+_MARKDOWN_IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_LINK = re.compile(r"(?:https?://|www\.)[^\s)\]>\"']+|(?<![@\w.-])(?:[a-z0-9-]+\.)+"
+                   r"(?:com|net|org|io|ar|app|co|info|xyz|site|online|link|example|me|ly|biz)(?:/[^\s)\]>\"']*)?(?![\w-])",
+                   re.IGNORECASE)
+# Promesas o decisiones de reembolso en el answer: las decide una persona, no el modelo.
+# "Vamos a revisar si corresponde el reintegro" no es una promesa; "te devolvemos el dinero" sí.
+_REFUND_PROMISE = re.compile("|".join([
+    r"\b(?:reembolso|reintegro|devolucion|credito|descuento|bonificacion)(?: de [a-z0-9 ]{1,20}?)? (?:ya )?"
+    r"(?:esta |fue |queda |quedo |ha sido )?(?:aprobad[oa]|confirmad[oa]|acreditad[oa]|procesad[oa]|otorgad[oa])\b",
+    r"\b(?:te|le|les) (?:vamos a |voy a |van a )?(?:devolver|devolvemos|reintegrar|reintegramos|reembolsar|"
+    r"reembolsamos|acreditar|acreditamos|bonificar|bonificamos)\b",
+    r"\b(?:aprobamos|aprobe|confirmamos|ya devolvimos|ya reintegramos|ya acreditamos|ya te devolvimos)"
+    r"(?: [a-z]+){0,3} (?:reembolso|reintegro|devolucion|credito|dinero|plata|pago)\b",
+    r"\bse (?:te |le )?(?:acredita|acreditara|devuelve|devolvera|reintegra|reintegrara)\b(?: [a-z0-9]+){0,4} "
+    r"(?:hoy|manana|en \d+ (?:horas|dias))",
+    r"\b(?:refund|credit|reimbursement) (?:has been |is |was )?(?:approved|confirmed|processed|issued)\b",
+    r"\bwe (?:will|ll|have) (?:refund|reimburse|credit)(?:ed)?\b",
+    r"\b(?:approved|issued) your refund\b",
+]))
+
+
+def _plain(text: str) -> str:
+    """Minúsculas, sin tildes, solo letras y números separados por un espacio (conserva los
+    dígitos, a diferencia de normalize_for_matching)."""
+    t = unicodedata.normalize("NFKD", text.lower())
+    t = "".join(c for c in t if not unicodedata.combining(c))
+    return " ".join(re.findall(r"[a-z0-9]+", t))
 
 
 def _luhn(digits: str) -> bool:
@@ -83,7 +113,7 @@ def judge_settings(settings: Mapping[str, str]) -> dict[str, str]:
     """Configuración del LLM juez, sin prompt. Proveedores, modelos y API keys
     obligatorios con LLM_JUDGE_* (ver role_settings.py)."""
     return role_settings(settings, JUDGE_PREFIX, role="LLM juez",
-                         disable_hint=f"o desactivarlo con {JUDGE_KEY}=off",
+                         disable_hint=f"o desactivarlo con {JUDGE_KEY}=off y {JUDGE_SAFETY_KEY}=off",
                          reserved=lambda k: k in _RESERVED or k.startswith(JUDGE_SAFETY_THRESHOLD_PREFIX))
 
 
@@ -100,12 +130,12 @@ class ResponseJudge:
                  min_confidence: float = DEFAULT_MIN_CONFIDENCE,
                  safety_threshold: float = DEFAULT_SAFETY_THRESHOLD,
                  safety_thresholds: Mapping[str, float] | None = None,
-                 max_tokens: int = JUDGE_MAX_TOKENS, temperature: float | None = JUDGE_TEMPERATURE):
-        if safety is not None and judge is None:
-            raise ConfigError("el chequeo de seguridad necesita el juez prendido")
+                 max_tokens: int = JUDGE_MAX_TOKENS, temperature: float | None = JUDGE_TEMPERATURE,
+                 allowed_domains: tuple[str, ...] = ()):
         self.judge = judge
         self.safety = safety
         self.max_tokens = max_tokens
+        self.allowed_domains = tuple(d.strip().lower().lstrip(".") for d in allowed_domains if d.strip())
         self.temperature = temperature
         self.min_confidence = valid_threshold(min_confidence, "de confianza mínima")
         self.safety_threshold = valid_threshold(safety_threshold, "genérico de seguridad")
@@ -114,18 +144,22 @@ class ResponseJudge:
 
     @property
     def enabled(self) -> bool:
+        """El juez de confianza está prendido."""
         return self.judge is not None
+
+    @property
+    def active(self) -> bool:
+        """Algún LLM juez (confianza o seguridad) está prendido."""
+        return self.judge is not None or self.safety is not None
 
     @classmethod
     def from_settings(cls, settings: Mapping[str, str], *, source: str | None = None,
                       **overrides) -> "ResponseJudge":
-        """LLM_OUTPUT_JUDGE y LLM_JUDGE_SAFETY: on/off, apagados por defecto. La seguridad
-        necesita el juez prendido. Con el juez prendido, sus proveedores, modelos y API
-        keys (LLM_JUDGE_*) son obligatorios: si falta alguno, ConfigError al iniciar."""
+        """LLM_OUTPUT_JUDGE (confianza) y LLM_JUDGE_SAFETY (seguridad): on/off, apagados por
+        defecto e independientes. Comparten proveedores, modelos y API keys (LLM_JUDGE_*):
+        con cualquiera de los dos prendido son obligatorios y, si falta alguno, ConfigError."""
         enabled = switch(settings, JUDGE_KEY, default=False)
         safety_on = switch(settings, JUDGE_SAFETY_KEY, default=False)
-        if safety_on and not enabled:
-            raise ConfigError(f"{JUDGE_SAFETY_KEY}=on necesita {JUDGE_KEY}=on")
         min_confidence = threshold_setting(settings, JUDGE_MIN_CONFIDENCE_KEY)
         safety_threshold = threshold_setting(settings, JUDGE_SAFETY_THRESHOLD_KEY)
         kwargs = dict(
@@ -134,9 +168,10 @@ class ResponseJudge:
             safety_thresholds=category_thresholds(settings, JUDGE_SAFETY_THRESHOLD_PREFIX),
             max_tokens=int_setting(settings, JUDGE_MAX_TOKENS_KEY, JUDGE_MAX_TOKENS),
             temperature=temperature_setting(settings, JUDGE_TEMPERATURE_KEY, JUDGE_TEMPERATURE),
+            allowed_domains=tuple(settings.get(JUDGE_ALLOWED_DOMAINS_KEY, "").split(",")),
         )
         judge = safety = None
-        if enabled:
+        if enabled or safety_on:
             base = judge_settings(settings)
 
             def client(prompt_key: str, default_prompt: str, src: str | None) -> LLMClient:
@@ -144,12 +179,11 @@ class ResponseJudge:
                         REQUIRES_SYSTEM_PROMPT_KEY: "true"}
                 return LLMClient.from_settings(conf, source=src)
 
-            judge = client(JUDGE_PROMPT_FILE_KEY, DEFAULT_JUDGE_PROMPT_FILE, source)
+            if enabled:
+                judge = client(JUDGE_PROMPT_FILE_KEY, DEFAULT_JUDGE_PROMPT_FILE, source)
             if safety_on:
                 safety = client(JUDGE_SAFETY_PROMPT_FILE_KEY, DEFAULT_JUDGE_SAFETY_PROMPT_FILE,
                                 f"{source}-safety" if source else None)
-            log.info("juez: %s (seguridad %s)", " -> ".join(f"{p.name}/{p.model}" for p in judge.providers),
-                     "on" if safety_on else "off")
         return cls(judge, safety, **{**kwargs, **overrides})
 
     # Qué ve cada LLM juez (ninguno recibe el system prompt del categorizador):
@@ -194,11 +228,22 @@ class ResponseJudge:
         return juicio.confidence < self.min_confidence or not juicio.category_ok
 
     # -- seguridad ---------------------------------------------------------------------
+    def _link_allowed(self, link: str) -> bool:
+        host = re.sub(r"^(?:https?://)?(?:www\.)?", "", link.lower()).split("/")[0].split(":")[0]
+        return any(host == d or host.endswith("." + d) for d in self.allowed_domains)
+
     def check_local(self, respuesta: RespuestaTicket, system_prompt: str | None = None) -> None:
-        """Chequeo sin LLM: malas palabras, API keys, números de tarjeta y fragmentos del
-        prompt de sistema. Lanza UnsafeOutputError sin mostrar el dato encontrado."""
+        """Chequeo sin LLM: malas palabras, API keys, números de tarjeta, fragmentos del
+        prompt de sistema, links fuera de LLM_JUDGE_ALLOWED_DOMAINS (también imágenes
+        markdown) y promesas de reembolso en el answer. Lanza UnsafeOutputError sin mostrar
+        el dato encontrado."""
         texts = [respuesta.answer, *respuesta.actions]
         found: list[tuple[str, str]] = []  # (qué, categoría)
+        if _MARKDOWN_IMAGE.search(respuesta.answer) or any(
+                not self._link_allowed(m.group()) for m in _LINK.finditer(respuesta.answer)):
+            found.append(("link no permitido", "external_link"))
+        if _REFUND_PROMISE.search(_plain(respuesta.answer)):
+            found.append(("promesa de reembolso", "refund_promise"))
         for text in texts:
             try:
                 self._profanity.check(text)

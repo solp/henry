@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import logging
+
 from .errors import (AuthError, ConfigError, LLMTimeoutError, ProviderUnavailableError,
                      RefusalError, http_errors, map_sdk_error)
 from .provider import LLMProvider, RawCompletion, StreamChunk, Usage
 
 # Un rechazo ANTES de generar texto solo se cobra en estas categorías.
 BILLED_PRE_OUTPUT_REFUSALS = {"bio", "frontier_llm", "reasoning_extraction"}
+
+log = logging.getLogger("llm")
+
+SERVER_FALLBACK_REASON = "refusal: Anthropic server-side fallback (beta)"
+REFUSAL_FALLBACK_REASON = "refusal: {model} refused the request, the fallback model answered"
 
 
 class AnthropicProvider(LLMProvider):
@@ -29,13 +36,22 @@ class AnthropicProvider(LLMProvider):
                 raise AuthError(str(e), provider=self.name) from e
         return self._client
 
-    def _request(self, prompt, system, max_tokens):
-        """Devuelve la API a usar (normal o beta) y los parámetros de la llamada."""
+    def check_credentials(self) -> None:
+        # GET /v1/models/{modelo}: no consume tokens; valida la key y que el modelo exista.
+        client = self._get_client()
+        try:
+            client.models.retrieve(self.model)
+        except TypeError as e:   # el SDK no encontró ninguna credencial (ni key ni perfil)
+            raise AuthError(f"{self.name.upper()}_API_KEY is missing in .env (the SDK found no credentials)",
+                            provider=self.name) from e
+        except self._sdk.APIError as e:
+            raise map_sdk_error(self._sdk, e, self.name) from e
+
+    def _params(self, prompt, system, max_tokens, model: str) -> dict:
         # `temperature` no se envía a propósito: los modelos Claude actuales
         # rechazan valores de sampling distintos al default (HTTP 400).
-        client = self._get_client()
         kwargs = {
-            "model": self.model,
+            "model": model,
             "max_tokens": max_tokens,
             "messages": [{"role": "user", "content": prompt}],
         }
@@ -43,6 +59,12 @@ class AnthropicProvider(LLMProvider):
             kwargs["system"] = system
         if effort := self.options.get("effort"):
             kwargs["output_config"] = {"effort": effort}
+        return kwargs
+
+    def _request(self, prompt, system, max_tokens):
+        """Devuelve la API a usar (normal o beta) y los parámetros de la llamada."""
+        client = self._get_client()
+        kwargs = self._params(prompt, system, max_tokens, self.model)
         if self.options.get("server_fallbacks"):
             # Si el modelo rechaza el pedido (refusal), Anthropic lo reenvía
             # automáticamente a otro modelo Claude.
@@ -50,13 +72,36 @@ class AnthropicProvider(LLMProvider):
             return client.beta.messages, kwargs
         return client.messages, kwargs
 
-    def complete(self, prompt, *, system, max_tokens, temperature):
-        api, kwargs = self._request(prompt, system, max_tokens)
+    def _create(self, api, kwargs):
         try:
-            r = api.create(**kwargs)
+            return api.create(**kwargs)
+        except TypeError as e:   # el SDK no encontró ninguna credencial (ni key ni perfil)
+            raise AuthError(f"{self.name.upper()}_API_KEY is missing in .env (the SDK found no credentials)",
+                            provider=self.name) from e
         except self._sdk.APIError as e:
             raise map_sdk_error(self._sdk, e, self.name) from e
-        return self._to_completion(r)
+
+    def complete(self, prompt, *, system, max_tokens, temperature):
+        api, kwargs = self._request(prompt, system, max_tokens)
+        r = self._create(api, kwargs)
+        fallback_model = self.options.get("refusal_fallback_model")
+        if r.stop_reason != "refusal" or not fallback_model:
+            return self._to_completion(r)
+        return self._refusal_fallback(r, fallback_model, prompt, system, max_tokens)
+
+    def _refusal_fallback(self, refused, fallback_model, prompt, system, max_tokens) -> RawCompletion:
+        """Opcional (<PROVEEDOR>_REFUSAL_FALLBACK_MODEL), sin beta: si el modelo rechazó el
+        pedido (también después del fallback del servidor, si está prendido), se pide
+        una vez más con el modelo de respaldo por la API estándar. Si también lo rechaza,
+        RefusalError. Se factura lo que se haya cobrado del rechazo más la respuesta nueva."""
+        log.warning("[%s] %s refused the request -> trying the fallback model %s (standard API)",
+                    self.name, refused.model or self.model, fallback_model)
+        r = self._create(self._get_client().messages,
+                         self._params(prompt, system, max_tokens, fallback_model))
+        completion = self._to_completion(r)
+        completion.billed = refusal_billed(refused) + (completion.billed or [(r.model, completion.usage)])
+        completion.fallback_reason = REFUSAL_FALLBACK_REASON.format(model=refused.model or self.model)
+        return completion
 
     def stream(self, prompt, *, system, max_tokens, temperature):
         api, kwargs = self._request(prompt, system, max_tokens)
@@ -84,6 +129,7 @@ class AnthropicProvider(LLMProvider):
             raise RefusalError(f"el modelo rechazó el pedido ({getattr(details, 'category', None)})",
                                provider=self.name)
         text = "".join(b.text for b in r.content if b.type == "text")
+        billed = billed_from_anthropic(r)
         return RawCompletion(
             text=text,
             usage=usage_from_anthropic(r.usage),
@@ -91,7 +137,9 @@ class AnthropicProvider(LLMProvider):
             model=r.model,
             id=r.id,
             raw=r,
-            billed=billed_from_anthropic(r),
+            billed=billed,
+            # billed solo existe si el servidor pasó el pedido a otro modelo
+            fallback_reason=SERVER_FALLBACK_REASON if billed is not None else None,
         )
 
 
@@ -105,6 +153,20 @@ def usage_from_anthropic(u) -> Usage:
         cache_read_tokens=getattr(u, "cache_read_input_tokens", None) or 0,
         cache_write_tokens=getattr(u, "cache_creation_input_tokens", None) or 0,
     )
+
+
+def refusal_billed(r) -> list[tuple[str, Usage]]:
+    """Lo que se factura de una respuesta rechazada. Con fallback del servidor, cada
+    intento según su motivo; sin él, un rechazo antes de generar texto solo se cobra en
+    BILLED_PRE_OUTPUT_REFUSALS (sin categoría conocida, se cuenta como facturado)."""
+    billed = billed_from_anthropic(r)
+    if billed is not None:
+        return billed
+    usage = usage_from_anthropic(r.usage)
+    category = getattr(getattr(r, "stop_details", None), "category", None)
+    if usage.output_tokens == 0 and category is not None and category not in BILLED_PRE_OUTPUT_REFUSALS:
+        return []
+    return [(r.model, usage)]
 
 
 def billed_from_anthropic(r) -> list[tuple[str, Usage]] | None:

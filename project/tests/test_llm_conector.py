@@ -784,7 +784,7 @@ class LatencyTests(unittest.TestCase):
         a = TimedProvider("a", self.clock, 2, [ok()])
         with self.assertLogs("llm", level="WARNING") as logs:
             self.client(a, slow_call_ms=1000).complete("hi")
-        self.assertIn("llamada lenta", logs.output[0])
+        self.assertIn("slow call", logs.output[0])
 
     def test_fast_call_does_not_warn(self):
         a = TimedProvider("a", self.clock, 0.5, [ok()])
@@ -884,6 +884,15 @@ class ExtraErrorMappingTests(unittest.TestCase):
     def setUp(self):
         self.sdk = fake_sdk()
 
+    def test_bare_error_code_gets_the_body_message(self):
+        """Gemini manda el error como lista: el SDK solo deja "Error code: 404"."""
+        exc = self.sdk.APIStatusError("Error code: 404", 404)
+        exc.response = SimpleNamespace(headers={}, text='[{"error": {"code": 404, "message": '
+                                                         '"This model models/x is no longer available"}}]')
+        e = lc.map_sdk_error(self.sdk, exc, "gemini")
+        self.assertIn("no longer available", str(e))
+        self.assertEqual(e.status_code, 404)
+
     def test_408_is_timeout(self):
         e = lc.map_sdk_error(self.sdk, self.sdk.APIStatusError("x", 408), "p")
         self.assertIsInstance(e, lc.LLMTimeoutError)
@@ -982,6 +991,83 @@ class AnthropicProviderTests(unittest.TestCase):
     def test_complete_refusal(self):
         with self.assertRaises(lc.RefusalError):
             self.provider(anthropic_message(stop="refusal")).complete("hola", **self.ARGS)
+
+    def refusal_provider(self, *results, **options):
+        """Proveedor que devuelve `results` en orden; registra cada llamada (normal o beta)."""
+        p = AnthropicProvider("anthropic", "claude-opus-5-5", api_key="k",
+                              refusal_fallback_model="claude-sonnet-5-5", **options)
+        queue, self.calls = list(results), []
+
+        def api(kind):
+            def call(**kwargs):
+                self.calls.append((kind, kwargs["model"]))
+                return queue.pop(0)
+            return SimpleNamespace(create=call)
+
+        p._client = SimpleNamespace(messages=api("normal"), beta=SimpleNamespace(messages=api("beta")))
+        p._sdk = self.sdk
+        return p
+
+    @staticmethod
+    def refused(output_tokens=0, category=None):
+        m = anthropic_message("", stop="refusal")
+        m.usage.output_tokens = output_tokens
+        m.stop_details = SimpleNamespace(category=category)
+        return m
+
+    def test_refusal_fallback_uses_the_standard_api(self):
+        ok_msg = anthropic_message('{"a": 1}')
+        ok_msg.model = "claude-sonnet-5-5"
+        # Con el fallback del servidor prendido: primero la beta y, si rechaza, la API normal.
+        p = self.refusal_provider(self.refused(category="cyber"), ok_msg, server_fallbacks=True)
+        r = p.complete("hola", **self.ARGS)
+        self.assertEqual(self.calls, [("beta", "claude-opus-5-5"), ("normal", "claude-sonnet-5-5")])
+        self.assertEqual((r.text, r.model), ('{"a": 1}', "claude-sonnet-5-5"))
+        self.assertIn("claude-opus-5-5 refused the request", r.fallback_reason)
+        # Un rechazo antes de generar texto (categoría no facturada) no se cobra.
+        self.assertEqual(r.billed, [("claude-sonnet-5-5", lc.Usage(10, 2))])
+
+    def test_refusal_fallback_bills_a_refusal_with_output(self):
+        ok_msg = anthropic_message('{"a": 1}')
+        ok_msg.model = "claude-sonnet-5-5"
+        r = self.refusal_provider(self.refused(output_tokens=5), ok_msg).complete("hola", **self.ARGS)
+        self.assertEqual([m for m, _ in r.billed], ["claude-opus-5-5", "claude-sonnet-5-5"])
+
+    def test_refusal_fallback_that_also_refuses(self):
+        p = self.refusal_provider(self.refused(), self.refused())
+        with self.assertRaises(lc.RefusalError):
+            p.complete("hola", **self.ARGS)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_no_refusal_no_fallback_call(self):
+        r = self.refusal_provider(anthropic_message()).complete("hola", **self.ARGS)
+        self.assertEqual((self.calls, r.fallback_reason), ([("normal", "claude-opus-5-5")], None))
+
+    def test_client_reports_model_change_after_refusal(self):
+        ok_msg = anthropic_message('{"a": 1}')
+        ok_msg.model = "claude-sonnet-5-5"
+        rows = []
+        p = self.refusal_provider(self.refused(), ok_msg)
+        c = lc.LLMClient(p, FakeProvider("relleno"), dict(lc.DEFAULT_PRICING, cheap=lc.Price(1, 2)),
+                         metrics=rows.append, sleep=lambda s: None)
+        with self.assertLogs("llm", "WARNING") as logs:
+            r = c.complete("hola")
+        self.assertEqual((r.provider, r.model), ("anthropic", "claude-sonnet-5-5"))
+        row = rows[0]
+        self.assertEqual((row["fallback"], row["fallback_from"], row["fallback_to"]),
+                         (True, "anthropic:claude-opus-5-5", "anthropic:claude-sonnet-5-5"))
+        self.assertIn("refused the request", row["fallback_reason"])
+        self.assertTrue(any("fallback triggered: model changed from anthropic:claude-opus-5-5 to "
+                            "anthropic:claude-sonnet-5-5" in line for line in logs.output))
+
+    def test_refusal_fallback_model_needs_price_and_must_differ(self):
+        p = AnthropicProvider("anthropic", "claude-opus-5-5", refusal_fallback_model="sin-precio")
+        with self.assertRaisesRegex(lc.ConfigError, "sin-precio"):
+            lc.LLMClient(p, FakeProvider("relleno"), dict(lc.DEFAULT_PRICING, cheap=lc.Price(1, 2)))
+        with self.assertRaisesRegex(lc.ConfigError, "distinto"):
+            lc.LLMClient.from_settings({"LLM_PRIMARY_PROVIDER": "anthropic", "LLM_SECONDARY_PROVIDER": "openai",
+                                        "ANTHROPIC_MODEL": "claude-opus-5-5",
+                                        "ANTHROPIC_REFUSAL_FALLBACK_MODEL": "claude-opus-5-5"})
 
     def test_complete_maps_api_errors(self):
         p = self.provider(self.sdk.APIStatusError("x", 401))
@@ -2150,11 +2236,11 @@ class CLITests(unittest.TestCase):
         self.assertEqual(list(out_json), ["answer", "confidence", "category", "actions", "model", "latency_s", "cost_usd", "fallback", "error", "rejected"])
         self.assertEqual({k: out_json[k] for k in respuesta("billing")}, respuesta("billing"))
         self.assertEqual((out_json["model"], out_json["cost_usd"], out_json["fallback"], out_json["error"]),
-                         ("cheap", 0.002, False, None))
-        self.assertIn("confianza: categorizador 0.90 (juez apagado)", self.logs)
+                         ("cheap", 0.002, None, None))
+        self.assertIn("confidence: categorizer 0.90 (judge off)", self.logs)
         self.assertIn('"spent_usd"', self.logs)
         self.assertIn('"category": "billing"', out)
-        self.assertIn("--- a / cheap", out)
+        self.assertIn("--- provider: a / model: cheap", out)
         self.assertIn('"spent_usd"', out)
 
     def test_stream_prints_text_once(self):
@@ -2182,7 +2268,7 @@ class CLITests(unittest.TestCase):
         c = make_client(a, b, system_prompt=self.TEMPLATE)
         code, out = self.run_cli(c)
         self.assertEqual((code, a.calls, b.calls), (0, 1, 1))
-        self.assertIn("--- b / ", out)
+        self.assertIn("--- provider: b / ", out)
         self.assertEqual(b.systems[-1], "EMPRESA_SOL | alta | " + ", ".join(CATEGORIAS))
 
     def test_invalid_schema_everywhere_returns_3(self):
@@ -2229,7 +2315,7 @@ class CLITests(unittest.TestCase):
                         FakeProvider("b", script=[ok(respuesta_json("account"))]))
         code, out = self.run_cli(c)
         self.assertEqual(code, 0)
-        self.assertIn("--- b / ", out)
+        self.assertIn("--- provider: b / ", out)
 
     def test_template_without_categorias_fails(self):
         c = make_client(FakeProvider("a"), system_prompt="Sos soporte.")
@@ -2254,6 +2340,116 @@ class CLITests(unittest.TestCase):
         self.assertEqual(code, 2)
         error = json.loads(out.getvalue())["error"]
         self.assertEqual((error["llm"], error["type"]), (None, "ConfigError"))
+
+
+class CredentialsTests(unittest.TestCase):
+    """Verificación de API key y modelo (GET /models/{modelo}), sin generar tokens."""
+
+    def setUp(self):
+        self.sdk = fake_sdk()
+
+    def with_models(self, p, result):
+        self.retrieved = []
+
+        def retrieve(model):
+            self.retrieved.append(model)
+            if isinstance(result, Exception):
+                raise result
+            return SimpleNamespace(id=model)
+
+        def list_models():
+            self.retrieved.append("*")
+            if isinstance(result, Exception):
+                raise result
+            return [SimpleNamespace(id=i) for i in (result or [p.model])]
+
+        p._client = SimpleNamespace(models=SimpleNamespace(retrieve=retrieve, list=list_models))
+        p._sdk = self.sdk
+        return p
+
+    def anthropic(self, result, model="cheap"):
+        return self.with_models(AnthropicProvider("anthropic", model, api_key="k"), result)
+
+    def openai(self, result, model="gpt-x"):
+        from llm.client.openai_provider import OpenAIProvider
+        return self.with_models(OpenAIProvider("openai", model, api_key="k"), result)
+
+    def test_providers_retrieve_their_model(self):
+        self.anthropic(None, model="claude-opus-5-5").check_credentials()
+        self.assertEqual(self.retrieved, ["claude-opus-5-5"])
+        # OpenAI/Groq: la lista de modelos (un nombre con "/" daría 404 en /models/{id}).
+        self.openai(None, model="openai/gpt-oss-120b").check_credentials()
+        self.assertEqual(self.retrieved, ["*"])
+        self.openai(["models/gemini-2.5-flash"], model="gemini-2.5-flash").check_credentials()
+
+    def test_openai_model_missing_from_list(self):
+        c = make_client(self.openai(["otro-modelo"], model="cheap"))
+        row = c.check_credentials()[0]
+        self.assertEqual(row["status"], "model_not_found")
+        self.assertIn("cheap no está en la lista", row["error"])
+
+    def test_statuses(self):
+        key = "sk-secreta-1234"
+        c = make_client(self.anthropic(self.sdk.APIStatusError(f"Incorrect API key {key}", 401)),
+                        self.openai(self.sdk.APIStatusError("model not found", 404), model="cheap"),
+                        optional=FakeProvider("fake"))
+        rows = c.check_credentials()
+        self.assertEqual([(r["slot"], r["provider"], r["status"]) for r in rows],
+                         [("primary", "anthropic", "rejected"), ("secondary", "openai", "model_not_found"),
+                          ("optional", "fake", "unchecked")])
+        # De una key rechazada no se muestra el mensaje del proveedor: puede repetir la key.
+        self.assertEqual(rows[0]["error"], "the provider answered HTTP 401")
+        self.assertNotIn(key, json.dumps(rows))
+
+    def test_missing_key_is_rejected_with_our_message(self):
+        from llm.client.openai_provider import OpenAIProvider
+        c = make_client(OpenAIProvider("openai", "cheap", base_url=lc.GROQ_BASE_URL))
+        row = c.check_credentials()[0]
+        self.assertEqual((row["status"], row["error"]), ("rejected", "falta GROQ_API_KEY en el .env"))
+
+    def test_unusable_sdk_is_reported(self):
+        p = AnthropicProvider("anthropic", "cheap", api_key="k")
+        with mock.patch.dict(sys.modules, {"anthropic": None}):
+            row = make_client(p).check_credentials()[0]
+        self.assertEqual(row["status"], "config")
+        self.assertIn("SDK no instalado", row["error"])
+
+    def test_gemini_400_invalid_key_is_rejected(self):
+        c = make_client(self.openai(self.sdk.APIStatusError("Invalid Auth key.", 400), model="cheap"))
+        row = c.check_credentials()[0]
+        self.assertEqual((row["status"], row["error"]), ("rejected", "the provider answered HTTP 400 (invalid key)"))
+
+    def test_anthropic_without_any_credential_is_rejected(self):
+        p = self.anthropic(TypeError("Could not resolve authentication method"))
+        row = make_client(p).check_credentials()[0]
+        self.assertEqual(row["status"], "rejected")
+        self.assertIn("ANTHROPIC_API_KEY is missing", row["error"])
+
+    def test_unexpected_exception_does_not_stop_the_check(self):
+        c = make_client(self.openai(RuntimeError("raro"), model="cheap"), FakeProvider("fake"))
+        rows = c.check_credentials()
+        self.assertEqual([r["status"] for r in rows], ["error", "unchecked"])
+
+    def test_network_error_is_unverified(self):
+        c = make_client(self.openai(self.sdk.APIConnectionError("sin red"), model="cheap"))
+        self.assertEqual(c.check_credentials()[0]["status"], "error")
+
+    def test_pipeline_logs_one_line_per_model(self):
+        from llm.pipeline import TicketPipeline
+        cat = make_client(self.anthropic(None), FakeProvider("fake"))
+        with self.assertLogs("llm.pipeline", "INFO") as logs:
+            TicketPipeline(cat).check_credentials()
+        text = "\n".join(logs.output)
+        self.assertIn("credentials OK: categorizer · primary anthropic:cheap", text)
+        self.assertIn("credentials not checked: categorizer · secondary fake:cheap", text)
+
+    def test_pipeline_logs_rejected_as_error(self):
+        from llm.pipeline import TicketPipeline
+        cat = make_client(self.anthropic(self.sdk.APIStatusError("bad key", 401)))
+        with self.assertLogs("llm.pipeline", "ERROR") as logs:
+            TicketPipeline(cat).check_credentials()
+        self.assertIn("credentials REJECTED: categorizer · primary anthropic:cheap -> "
+                      "the provider answered HTTP 401", "\n".join(logs.output))
 
 
 if __name__ == "__main__":

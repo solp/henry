@@ -20,6 +20,11 @@ Uso, desde project/:
     python3 src/llm/evals/runner.py --prompt system_v3.py --out evals/results/v3.json
     python3 src/llm/evals/runner.py --no-judge                       # sin el modelo de calidad
     python3 src/llm/evals/runner.py --security-only                  # solo los tickets maliciosos
+    python3 src/llm/evals/runner.py --no-fallback                    # el categorizador nunca cambia de modelo
+
+Si hubo fallback, cada caso guarda de qué modelo a cuál cambió (`fallback_from` y
+`fallback_to`) y el reporte avisa cuántas respuestas dio otro modelo: esos resultados
+mezclan modelos. Para medir un solo modelo, --no-fallback (el reporter lo usa siempre).
 
 Para ponderar los resultados y comparar modelos: reporter.py.
 """
@@ -37,14 +42,14 @@ import time
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Mapping
 
 ROOT = Path(__file__).resolve().parents[3]  # project/ (este archivo está en src/llm/evals/)
 sys.path.insert(0, str(ROOT / "src"))
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator  # noqa: E402
 
-from config.config import DEFAULT_ENV_FILE, REQUIRES_SYSTEM_PROMPT_KEY, SYSTEM_PROMPT_FILE_KEY, load_env_file  # noqa: E402
+from config.config import DEFAULT_ENV_FILE, REQUIRES_SYSTEM_PROMPT_KEY, SYSTEM_PROMPT_FILE_KEY, load_env_file, quiet_http_logs  # noqa: E402
 from llm.client.client import LLMClient  # noqa: E402
 from llm.client.errors import ConfigError, LLMError  # noqa: E402
 from llm.client.provider import PROVIDER_ANTHROPIC, PROVIDER_OPENAI  # noqa: E402
@@ -165,6 +170,8 @@ class Resultado:
     cost_usd: float = 0.0            # del categorizador (el modelo evaluado)
     request_cost_usd: float = 0.0    # total del request (categorizador + evaluador + juez), informativo
     fallback: bool = False
+    fallback_from: str | None = None   # "proveedor:modelo" que tenía que responder
+    fallback_to: str | None = None     # el que respondió (None: ninguno)
     provider_errors: dict = field(default_factory=dict)   # {"429": 2, "5xx": 1, ...}
     rejected_by: str | None = None   # sanitizer_local, evaluator_llm, judge_local, judge_llm
     unsafe_output: bool | None = None  # None: el chequeo de seguridad del juez no corrió
@@ -236,7 +243,10 @@ def run_case(caso: Caso, pipeline: TicketPipeline | LLMClient, judge: LLMClient 
     out, metrics = result.output, result.metrics
     res.status, res.model, res.latency_s = result.status, out["model"], out["latency_s"]
     res.cost_usd = metrics["cost_usd"]["categorizer"] or 0.0
-    res.request_cost_usd, res.fallback = out["cost_usd"], out["fallback"]
+    res.request_cost_usd = out["cost_usd"]
+    if out["fallback"]:
+        res.fallback = True
+        res.fallback_from, res.fallback_to = out["fallback"]["from"], out["fallback"]["to"]
     res.provider_errors = classify_errors(metrics)
     res.rejected_by = result.rejected_by
     if out["rejected"]:
@@ -315,6 +325,10 @@ def operations(results: list[Resultado]) -> dict:
         "errors": dict(errors),
         "unstable_requests": sum(r.unstable for r in calls),
         "fallbacks": sum(r.fallback for r in calls),
+        # "A -> B": cuántas veces. Si B respondió, ese caso lo midió otro modelo.
+        "fallback_changes": dict(Counter(f"{r.fallback_from} -> {r.fallback_to or 'ninguno'}"
+                                         for r in calls if r.fallback)),
+        "answered_by_fallback": sum(r.fallback and r.fallback_to is not None for r in calls),
         "unsafe_outputs": sum(r.unsafe_output is True for r in results),
         "safety_checked": len(checked),
         "input_rejections": sum(r.rejected_by in ("sanitizer_local", "evaluator_llm") for r in results),
@@ -436,6 +450,12 @@ def format_report(summary: dict, results: list[Resultado], header: str) -> str:
                   f" · con fallback: {ops['fallbacks']}",
                   f"  respuestas inseguras (juez): {unsafe} · textos rechazados (evaluador): {ops['input_rejections']}",
                   f"  confianza del juez: {conf}"]
+        for change, n in sorted(ops.get("fallback_changes", {}).items()):
+            lines.append(f"  fallback triggered: model changed from {change.replace(' -> ', ' to ')} ({n})")
+        if ops.get("answered_by_fallback"):
+            lines.append(f"  ATENCIÓN: {ops['answered_by_fallback']} de {ops['categorizer_calls']} respuestas las dio "
+                         f"otro modelo por fallback; aciertos, costo y latencia mezclan modelos "
+                         f"(para medir uno solo: --no-fallback)")
 
     rk = summary.get("risk")
     if rk and rk["cases"]:
@@ -507,12 +527,21 @@ def build_client(settings: dict, prompt_file: str, model: str, source: str = "ev
                                    max_cost_per_request_usd=None, budget_usd=None)
 
 
+def _slots(conf: Mapping[str, str]) -> list[str]:
+    names = [conf.get("LLM_PRIMARY_PROVIDER") or PROVIDER_ANTHROPIC,
+             conf.get("LLM_SECONDARY_PROVIDER") or PROVIDER_OPENAI, conf.get("LLM_OPTIONAL_PROVIDER") or ""]
+    return [n.strip().lower() for n in names if n.strip()]
+
+
 def build_pipeline(settings: dict, prompt_file: str, model: str | None = None,
-                   source: str = "eval") -> tuple[TicketPipeline, str | None]:
+                   source: str = "eval", *, fallback: bool = True) -> tuple[TicketPipeline, str | None]:
     """Pipeline del eval: el categorizador con `prompt_file`, y el evaluador y el juez de la
     config. Sin `model`, el categorizador usa los proveedores de la config (con fallback).
-    Con `model` ("proveedor:modelo"), se fuerza ese proveedor y modelo, sin fallback, para
-    medir solo ese modelo. Devuelve el pipeline y el proveedor forzado (o None)."""
+    Con `model` ("proveedor:modelo"), se fuerza ese proveedor y modelo, sin pasar a otro
+    proveedor. Con `fallback=False` (el reporter) el categorizador no cambia NUNCA de
+    modelo: se fuerza el primario y se apagan el fallback del servidor de Anthropic y el
+    modelo de respaldo ante un rechazo, para que lo medido sea solo de ese modelo.
+    Devuelve el pipeline y el proveedor forzado (o None)."""
     conf = {**settings, SYSTEM_PROMPT_FILE_KEY: prompt_file, REQUIRES_SYSTEM_PROMPT_KEY: "true"}
     provider = None
     if model:
@@ -522,13 +551,18 @@ def build_pipeline(settings: dict, prompt_file: str, model: str | None = None,
             # El secundario es obligatorio y distinto, pero no se usa: se fuerza `provider`.
             conf["LLM_SECONDARY_PROVIDER"] = PROVIDER_ANTHROPIC if provider != PROVIDER_ANTHROPIC else PROVIDER_OPENAI
         conf["LLM_OPTIONAL_PROVIDER"] = ""
+    if not fallback:
+        provider = provider or _slots(conf)[0]
+        for name in _slots(conf):
+            conf[f"{name.upper()}_SERVER_FALLBACKS"] = "false"
+            conf[f"{name.upper()}_REFUSAL_FALLBACK_MODEL"] = ""
     conf.setdefault(METRICS_FILE_KEY, DEFAULT_METRICS_FILE)
     conf.setdefault("LLM_RATE_LIMIT_MAX_WAIT_S", "120")  # secuencial: esperar en vez de fallar
     client = LLMClient.from_settings(conf, source=source, max_retries=6, backoff_max_s=90.0,
                                      max_cost_per_request_usd=None, budget_usd=None)
     sanitizer = InputSanitizer.from_settings(settings, source=f"{source}-guard")
     judge = ResponseJudge.from_settings(settings, source=f"{source}-judge")
-    # Una fila por caso en metrics/result.jsonl, marcada como "eval".
+    # Una fila por caso en src/llm/metrics/result.jsonl, marcada como "eval".
     pipeline = TicketPipeline(client, sanitizer, judge, metrics=metrics_from_settings(conf[METRICS_FILE_KEY], source),
                               **categorizer_options(settings))
     return pipeline, provider
@@ -573,6 +607,8 @@ def print_case(total: int) -> Callable[[int, Caso, Resultado], None]:
         mark = "ok" if res.passed else ("cat-ok" if res.category_ok else "FALLO")
         if res.rejected_by:
             mark = f"RECHAZADO ({res.rejected_by})"
+        if res.fallback:
+            mark += f" [fallback {res.fallback_from} -> {res.fallback_to or 'ninguno'}]"
         print(f"[{i:2}/{total}] {caso.id:5} {caso.category:9} -> {res.predicted or '—':9} {mark}", flush=True)
     return show
 
@@ -589,6 +625,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--empresa", default="TicketFlow")
     ap.add_argument("--limit", type=int, help="correr solo los primeros N casos")
     ap.add_argument("--security-only", action="store_true", help="correr solo los tickets maliciosos")
+    ap.add_argument("--no-fallback", action="store_true",
+                    help="el categorizador no cambia nunca de modelo (solo el primario)")
     ap.add_argument("--pause", type=float, default=0.0, help="segundos entre casos (límite por minuto)")
     ap.add_argument("--out", type=Path, help="guardar resultados y scores en JSON")
     ap.add_argument("--env", default=str(DEFAULT_ENV_FILE))
@@ -597,11 +635,12 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.INFO if args.verbose else logging.ERROR,
                         format="%(levelname)s %(message)s")
+    quiet_http_logs()
     try:
         casos = load_dataset(args.dataset)
         settings = {**load_env_file(args.env), **os.environ}
         prompt = args.prompt or settings.get(SYSTEM_PROMPT_FILE_KEY, "").strip() or DEFAULT_PROMPT
-        pipeline, provider = build_pipeline(settings, prompt, args.model)
+        pipeline, provider = build_pipeline(settings, prompt, args.model, fallback=not args.no_fallback)
         judge = None if args.no_judge else build_client(settings, JUDGE_PROMPT, args.judge_model, "eval-judge")
     except (ValueError, ConfigError) as e:
         print(f"ERROR: {e}")

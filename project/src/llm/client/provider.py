@@ -75,6 +75,8 @@ class RawCompletion:
     # Tokens facturados por modelo, si hubo más de un intento (fallback del server).
     # Si es None, se factura `usage` al precio de `model`.
     billed: list[tuple[str, Usage]] | None = None
+    # Si respondió otro modelo del mismo proveedor (rechazo + fallback), por qué.
+    fallback_reason: str | None = None
 
 
 @dataclass
@@ -109,6 +111,12 @@ class LLMProvider(ABC):
         """Devuelve los fragmentos de a uno; el último trae `completion`.
         Hace UNA llamada. Debe lanzar solo LLMError."""
 
+    def check_credentials(self) -> None:
+        """Verifica, sin generar tokens, que el proveedor acepta la API key y conoce el
+        modelo. Lanza LLMError si no (AuthError: key rechazada; 404: modelo inexistente).
+        NotImplementedError: el proveedor no sabe verificarlo."""
+        raise NotImplementedError
+
 
 # ---------------------------------------------------------------------------
 # Registro de proveedores, modelos y precios por defecto
@@ -120,6 +128,7 @@ PROVIDER_OPENAI = "openai"
 # Los proveedores de tipo `openai` usan Groq, que es compatible con el SDK de OpenAI.
 # Se cambia con <PROVEEDOR>_BASE_URL.
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 
 
 def provider_types() -> dict[str, type[LLMProvider]]:
@@ -146,4 +155,7 @@ DEFAULT_PRICING: dict[str, Price] = {
     # Groq: console.groq.com/docs/models. La caché tiene 50% de descuento sobre la entrada.
     "openai/gpt-oss-20b": Price(0.075, 0.30, cache_read_per_mtok=0.0375),
     "openai/gpt-oss-120b": Price(0.15, 0.60, cache_read_per_mtok=0.075),
+    "gemini-3.5-flash-lite":Price(0,0, cache_read_per_mtok=0.075),
+    "gemini-2.5-flash": Price(0.2, 0.60, cache_read_per_mtok=0.075), ##inventado con fines practicos
+    "qwen/qwen3.8-27b": Price(0.1, 0.60, cache_read_per_mtok=0.075), ##inventado con fines practicos
 }

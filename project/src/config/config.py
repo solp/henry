@@ -26,6 +26,15 @@ _FALSE_VALUES = {"0", "false", "no", "off"}
 
 log = logging.getLogger("llm")
 
+# Clientes HTTP de los SDKs: en INFO loguean cada request ("HTTP Request: POST ...").
+HTTP_LOGGERS = ("httpx", "httpx2", "httpcore")
+
+
+def quiet_http_logs() -> None:
+    """Solo deja pasar WARNING o más de los clientes HTTP de los SDKs."""
+    for name in HTTP_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
+
 
 def requires_system_prompt(settings: Mapping[str, str]) -> bool:
     """Valor de REQUIRES_SYSTEM_PROMPT (false por defecto). Un valor inválido es un error,
@@ -163,7 +172,7 @@ def load_prompt(settings: Mapping[str, str], prompts_dir: str | Path | None = No
         if required:
             raise ConfigError(f"{REQUIRES_SYSTEM_PROMPT_KEY}=true y no existe el prompt {name!r} en {base}")
         if configured:  # pidieron un archivo puntual: probablemente sea un error de nombre
-            log.warning("no existe el prompt %r en %s: se continúa sin system", name, base)
+            log.warning("prompt %r not found in %s: continuing without a system prompt", name, base)
         return None
     
     try:

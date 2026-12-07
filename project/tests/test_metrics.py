@@ -1,4 +1,4 @@
-"""Métricas por request (metrics/result.jsonl): un registro por cada complete() o stream()."""
+"""Métricas por request (src/llm/metrics/result.jsonl): un registro por cada complete() o stream()."""
 
 import json
 import sys
@@ -203,7 +203,7 @@ class WriterTests(unittest.TestCase):
         self.assertIn("ñ", lines[1])
 
     def test_relative_paths_are_relative_to_project(self):
-        self.assertEqual(resolve_metrics_path("metrics/result.jsonl"), PROJECT_ROOT / "metrics" / "result.jsonl")
+        self.assertEqual(resolve_metrics_path("src/llm/metrics/result.jsonl"), PROJECT_ROOT / "src" / "llm" / "metrics" / "result.jsonl")
         self.assertEqual(resolve_metrics_path("/tmp/x.jsonl"), Path("/tmp/x.jsonl"))
 
     def test_from_settings_values(self):
@@ -234,7 +234,7 @@ class CLIMetricsTests(unittest.TestCase):
         fake = make_client(FakeProvider("a", script=[ok(CATEGORIA_OK)]))
         env = {k: v for k, v in os.environ.items() if k != "LLM_METRICS_FILE"}
         rows = []
-        # El pipeline escribe la fila: se reemplaza el writer para no tocar el metrics/result.jsonl real.
+        # El pipeline escribe la fila: se reemplaza el writer para no tocar el src/llm/metrics/result.jsonl real.
         with mock.patch.object(cli.LLMClient, "from_settings", return_value=fake) as fs, \
                 mock.patch.object(cli.InputSanitizer, "from_settings", return_value=cli.InputSanitizer()), \
                 mock.patch.object(cli.ResponseJudge, "from_settings", return_value=cli.ResponseJudge()), \
@@ -243,9 +243,9 @@ class CLIMetricsTests(unittest.TestCase):
                 redirect_stdout(io.StringIO()), capture_cli_logs(io.StringIO()):
             self.assertEqual(cli.main(["pregunta", "--env-file", "/no/existe/.env", "--var", "prioridad=alta"]), 0)
         settings, kwargs = fs.call_args.args[0], fs.call_args.kwargs
-        self.assertEqual(settings["LLM_METRICS_FILE"], "metrics/result.jsonl")
+        self.assertEqual(settings["LLM_METRICS_FILE"], "src/llm/metrics/result.jsonl")
         self.assertEqual(kwargs, {"source": "cli"})
-        self.assertEqual(mfs.call_args.args, ("metrics/result.jsonl", "cli"))
+        self.assertEqual(mfs.call_args.args, ("src/llm/metrics/result.jsonl", "cli"))
         self.assertEqual(len(rows), 1)  # una sola fila por request
         self.assertEqual((rows[0]["status"], rows[0]["model"]), ("ok", "cheap"))
 

@@ -110,7 +110,7 @@ def rate_limit_from_settings(value: str) -> float | None:
     if not value:
         return DEFAULT_RATE_LIMIT_RPM
     if value == "off":
-        log.warning("%s=off: el cliente no limita los requests", RATE_LIMIT_KEY)
+        log.warning("%s=off: the client does not rate-limit requests", RATE_LIMIT_KEY)
         return None
     try:
         rpm = float(value)
@@ -140,6 +140,7 @@ class LLMResponse:
     data: Any = None          # complete(): el JSON de `text` ya parseado (o la instancia del
                               # response_model); stream(): None
     raw: Any = field(default=None, repr=False, compare=False)  # respuesta original del SDK
+    fallback_reason: str | None = None  # si respondió otro modelo del mismo proveedor, por qué
 
     def to_dict(self) -> dict:
         """Todo menos `raw`, listo para loguear o serializar a JSON."""
@@ -243,6 +244,21 @@ class _Trace:
     waits: int
     circuits: dict
     errors: _RequestErrors = field(default_factory=_RequestErrors)
+    candidates: list = field(default_factory=list)   # proveedores del request, en orden
+
+
+def _label(provider: str | None, model: str | None) -> str | None:
+    return f"{provider}:{model}" if provider and model else None
+
+
+def fallback_message(info: dict) -> str | None:
+    """"fallback triggered: model changed from A to B (reason)", o None si no hubo fallback."""
+    if not info.get("fallback"):
+        return None
+    reason = f" ({info['fallback_reason']})" if info.get("fallback_reason") else ""
+    if info.get("fallback_to") is None:
+        return f"fallback triggered: {info['fallback_from']} failed and no other model answered{reason}"
+    return f"fallback triggered: model changed from {info['fallback_from']} to {info['fallback_to']}{reason}"
 
 
 class LLMStream:
@@ -325,7 +341,9 @@ class LLMClient:
         names = [p.name for p in providers]
         if len(set(names)) != len(names):
             raise ConfigError(f"los proveedores deben ser distintos: {names}")
-        missing = [p.model for p in providers if p.model not in pricing]
+        models = [p.model for p in providers] + [p.options["refusal_fallback_model"] for p in providers
+                                                 if p.options.get("refusal_fallback_model")]
+        missing = [m for m in dict.fromkeys(models) if m not in pricing]
         if missing:
             # Sin precio no hay control de costo: mejor fallar al arrancar.
             raise ConfigError(f"faltan precios para los modelos: {missing}")
@@ -419,6 +437,11 @@ class LLMClient:
                 options["server_fallbacks"] = get(f"{P}_SERVER_FALLBACKS", True, as_bool)
                 if effort := get(f"{P}_EFFORT"):
                     options["effort"] = effort
+                # Opcional, sin beta: si el modelo rechaza el pedido, reintenta con este.
+                if fallback_model := get(f"{P}_REFUSAL_FALLBACK_MODEL"):
+                    if fallback_model == model:
+                        raise ConfigError(f"{P}_REFUSAL_FALLBACK_MODEL tiene que ser distinto de {P}_MODEL")
+                    options["refusal_fallback_model"] = fallback_model
             elif ptype == PROVIDER_OPENAI:
                 base_url = get(f"{P}_BASE_URL", GROQ_BASE_URL).rstrip("/")
                 options["base_url"] = base_url
@@ -520,6 +543,7 @@ class LLMClient:
         modelo, pasa al siguiente (sin reintentar en el mismo)."""
         trace = self._trace_start("complete")
         try:
+            trace.candidates = self._candidates(provider)
             self._throttle()
             resp = self._complete(prompt, variables, max_tokens, temperature, provider,
                                   response_model, trace.errors)
@@ -560,6 +584,7 @@ class LLMClient:
                        temperature) -> Generator[str, None, LLMResponse]:
         # Empieza a medir recién cuando el consumidor empieza a recorrer el stream.
         trace = self._trace_start("stream")
+        trace.candidates = candidates
         try:
             self._throttle()
             resp = yield from self._stream(candidates, prompt, system, max_tokens, temperature, trace.errors)
@@ -571,6 +596,41 @@ class LLMClient:
             raise
         self._trace_end(trace, response=resp)
         return resp
+
+    def check_credentials(self) -> list[dict]:
+        """Verifica la API key y el modelo de cada proveedor (sin generar tokens). Una
+        entrada por proveedor, en orden de fallback: slot, provider, model, status y error.
+        status: "ok", "rejected" (la key no sirve), "model_not_found", "config" (no se puede
+        usar el proveedor, p. ej. el SDK no importa), "error" (no se pudo verificar: red,
+        timeout, 5xx...) o "unchecked" (el proveedor no sabe verificarlo).
+        El error de una key rechazada no incluye el mensaje del proveedor: algunos repiten
+        parte de la key."""
+        out = []
+        for slot, p in zip(("primary", "secondary", "optional"), self.providers):
+            status, error = "ok", None
+            try:
+                p.check_credentials()
+            except NotImplementedError:
+                status = "unchecked"
+            except AuthError as e:
+                status = "rejected"
+                if e.status_code is None:   # nuestro: falta la key o el SDK no la pudo usar
+                    error = str(e.args[0])[:200]
+                else:
+                    error = f"the provider answered HTTP {e.status_code}"
+            except ConfigError as e:   # p. ej. el SDK no se puede importar
+                status, error = "config", str(e.args[0])[:300]
+            except LLMError as e:
+                if e.status_code == 400 and re.search(r"api.?key|auth", str(e.args[0]), re.I):
+                    # Gemini responde 400 "Invalid Auth key" / API_KEY_INVALID en vez de 401
+                    status, error = "rejected", "the provider answered HTTP 400 (invalid key)"
+                else:
+                    status = "model_not_found" if e.status_code == 404 else "error"
+                    error = str(e)[:200]
+            except Exception as e:   # un error inesperado del SDK no corta la verificación de los demás
+                status, error = "error", f"{type(e).__name__}: {str(e)[:200]}"
+            out.append({"slot": slot, "provider": p.name, "model": p.model, "status": status, "error": error})
+        return out
 
     def reset_circuit(self, provider: str) -> None:
         """Cierra el circuito a mano, por ejemplo cuando se agotaron las aperturas."""
@@ -656,7 +716,7 @@ class LLMClient:
             raise RetryAfterTooLongError(
                 f"hay que esperar {wait:.1f}s y el máximo configurado es {self.backoff_max_s:.1f}s",
                 provider=first.name, status_code=429, retry_after_s=wait)
-        log.info("todos los proveedores con rate limit: espero %.2fs por %s", wait, first.name)
+        log.info("wait_for_release: all providers rate-limited: waiting %.2fs for %s", wait, first.name)
         self._rate_limit_waits += 1
         self._pause(wait)
         for p in limited:
@@ -674,7 +734,7 @@ class LLMClient:
         try:
             self._check_budget(p, price, prompt, system, max_tokens)
         except BudgetExceededError as e:
-            log.warning("%s", e)
+            log.warning("BudgetExceededError: %s", e)
             _skip(errors, p.name, "budget", e)
             return False  # quizá el siguiente proveedor es más barato
         return True
@@ -739,7 +799,7 @@ class LLMClient:
         self._circuits[p.name].record_success()
         self.records.append(CallRecord(p.name, model, False, latency, attempt, raw.usage, cost, str(e),
                                        error_type=type(e).__name__, decision="next_provider"))
-        log.warning("%s -> paso al siguiente proveedor (costo $%.6f)", e, cost)
+        log.warning("%s -> moving to the next provider (cost $%.6f)", e, cost)
 
     def _stream(self, candidates, prompt, system, max_tokens, temperature,
                 errors: list[LLMError] | None = None) -> Generator[str, None, LLMResponse]:
@@ -792,21 +852,21 @@ class LLMClient:
         self.records.append(rec)
         if isinstance(e, RateLimitError):  # no se reintenta acá: primero se prueba otro proveedor
             self._start_cooldown(p, e)
-            log.warning("%s -> queda en espera, paso al siguiente proveedor", e)
+            log.warning("%s -> on hold, moving to the next provider", e)
             errors.append(e)
             return False
         self._record_availability_failure(p, e)
         if self._circuits[p.name].state != CIRCUIT_CLOSED:  # abierto o prueba fallida: no insistir
-            log.warning("%s -> circuito %s, paso al siguiente proveedor", e, self._circuits[p.name].state)
+            log.warning("%s -> circuit %s, moving to the next provider", e, self._circuits[p.name].state)
             errors.append(e)
             return False
         if e.retryable and attempt <= self.max_retries:
             delay = self._backoff(attempt, e)
-            log.info("%s -> reintento %d en %.2fs", e, attempt, delay)
+            log.info("should_retry: %s -> retry %d in %.2fs", e, attempt, delay)
             rec.decision = "retry"
             self._pause(delay)
             return True
-        log.warning("%s -> paso al siguiente proveedor", e)
+        log.warning("%s -> moving to the next provider", e)
         errors.append(e)
         return False
 
@@ -820,11 +880,12 @@ class LLMClient:
         self.spent_usd += cost
         self.records.append(CallRecord(p.name, model, True, latency, attempt, raw.usage, cost))
         if self.slow_call_ms and latency > self.slow_call_ms:
-            log.warning("[%s] llamada lenta: %.0f ms (umbral %.0f ms)", p.name, latency, self.slow_call_ms)
-        log.info("[%s/%s] ok %.0f ms, %d in + %d out tokens, $%.6f", p.name, model, latency,
+            log.warning("[%s] slow call: %.0f ms (threshold %.0f ms)", p.name, latency, self.slow_call_ms)
+        log.info("success llm response: [%s/%s] %.0f ms, %d in + %d out tokens, $%.6f", p.name, model, latency,
                  raw.usage.input_tokens, raw.usage.output_tokens, cost)
         return LLMResponse(raw.text, p.name, model, raw.usage, cost, latency, attempt,
-                           raw.stop_reason, raw.id, data=data, raw=raw.raw)
+                           raw.stop_reason, raw.id, data=data, raw=raw.raw,
+                           fallback_reason=raw.fallback_reason if model != p.model else None)
 
     def _cost(self, p, raw: RawCompletion, model: str) -> float:
         if raw.billed is None:
@@ -844,7 +905,7 @@ class LLMClient:
                                        error_type=type(exc).__name__ if exc else "Cancelled",
                                        status_code=exc.status_code if exc else None))
         message = error if error.startswith("[") else f"[{p.name}] {error}"  # los LLMError ya traen el proveedor
-        log.warning("%s (costo estimado $%.6f)", message, cost)
+        log.warning("%s (estimated cost $%.6f)", message, cost)
 
     def _throttle(self) -> None:
         """Límite propio del cliente: espera su turno o rechaza, antes de llamar a nadie."""
@@ -853,10 +914,10 @@ class LLMClient:
         try:
             wait = self.rate_limiter.acquire()
         except RequestRateLimitedError as e:
-            log.warning("%s", e)
+            log.warning("RequestRateLimitedError: %s", e)
             raise
         if wait > 0:
-            log.info("límite del cliente: espero %.2fs para hacer el request", wait)
+            log.info("rate limiter: client limit: waiting %.2fs before the request", wait)
             self._pause(wait)
 
     def _pause(self, seconds: float) -> None:
@@ -871,12 +932,14 @@ class LLMClient:
 
     def _trace_end(self, trace: _Trace, *, response: LLMResponse | None = None,
                    error: LLMError | None = None, cancelled: bool = False) -> None:
+        if message := fallback_message(self._fallback_info(trace, response)):
+            log.warning("%s", message)
         if self.metrics is None:
             return
         try:
             self.metrics(self._metrics_record(trace, response, error, cancelled))
         except Exception:  # las métricas nunca rompen un request
-            log.exception("no se pudo registrar la métrica del request")
+            log.exception("could not record the request metrics")
 
     def _metrics_record(self, trace: _Trace, response: LLMResponse | None, error: LLMError | None,
                         cancelled: bool) -> dict:
@@ -901,7 +964,9 @@ class LLMClient:
             "cost_usd": round(sum(r.cost_usd for r in attempts), 8),
             "cost_usd_breakdown": self._cost_breakdown(attempts),
             "providers_tried": tried,
-            "fallback": len(tried) > 1 or bool(skipped),
+            # fallback, fallback_from (el modelo que tenía que responder), fallback_to (el que
+            # respondió) y fallback_reason (el error o rechazo que lo provocó)
+            **self._fallback_info(trace, response),
             "attempts_total": len(attempts),
             "retries": len(attempts) - len(tried),   # reintentos en el mismo proveedor
             "rate_limit_waits": self._rate_limit_waits - trace.waits,
@@ -912,6 +977,25 @@ class LLMClient:
             "attempts": [r.to_metrics() for r in attempts],
             "error": None if error is None else {"type": type(error).__name__, "message": str(error)},
         }
+
+    def _fallback_info(self, trace: _Trace, response: LLMResponse | None) -> dict:
+        """Hubo fallback si se probó más de un proveedor, se salteó alguno o respondió otro
+        modelo del mismo proveedor (rechazo de Anthropic). El "de" es el primer proveedor del
+        request y el "a", el que respondió."""
+        attempts = self.records[trace.first_record:]
+        tried = {r.provider for r in attempts}
+        first = trace.candidates[0] if trace.candidates else None
+        start = _label(first.name, first.model) if first else None
+        end = _label(response.provider, response.model) if response else None
+        fallback = len(tried) > 1 or bool(trace.errors.skipped) or (response is not None and end != start)
+        if not fallback:
+            return {"fallback": False, "fallback_from": None, "fallback_to": None, "fallback_reason": None}
+        if trace.errors:
+            e = trace.errors[0]
+            reason = f"{type(e).__name__}" + (f" {e.status_code}" if e.status_code else "")
+        else:
+            reason = response.fallback_reason if response else None
+        return {"fallback": True, "fallback_from": start, "fallback_to": end, "fallback_reason": reason}
 
     def _cost_breakdown(self, attempts: list[CallRecord]) -> dict:
         """Costo de los intentos separado en prompt (entrada, incluida la caché) y completion

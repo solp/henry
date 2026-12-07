@@ -13,7 +13,7 @@ Es distinto del 429 de un proveedor: este límite lo pone el cliente, antes de l
 - Cuenta requests, no intentos: cada complete() o stream() ocupa un lugar, aunque después tenga reintentos o fallback.
 - Si no hay lugar, lanza RequestRateLimitedError con retry_after_s (los segundos que faltan para que haya lugar). No llama a ningún proveedor ni genera costo.
 - Es distinto del 429 de un proveedor: no es un RateLimitError, así que no pone a ningún proveedor en espera.
-- Queda en metrics/result.jsonl como un request con error y 0 intentos.
+- Queda en src/llm/metrics/result.jsonl como un request con error y 0 intentos.
 - Funciona con varios threads a la vez: está protegido con un lock, y hay un test que lo verifica.
 
 TODO(redis): el balde vive en memoria, por proceso. Con varios procesos o servidores,
