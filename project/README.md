@@ -3,7 +3,7 @@
 Conector para llamar a modelos de lenguaje (OpenAI, Anthropic, ...) a través de una interfaz única.
 Conector para llamar a modelos de lenguaje (OpenAI, Anthropic, ...) a través de una interfaz única.
 Permite categorizar tickets de usuarios, y sugerir respuestas sobre accionables posibles.
-Se permite evaluar modelos con un reporter en base a criterios definidos de aceptacion de un modelo, ver mas en seccion Evals.
+Se permite evaluar modelos con un reporter en base a criterios definidos de aceptacion de un modelo, ver mas en seccion Evals-Reporte y puntaje de modelos.
 
 - **reintentos** con backoff exponencial y jitter ante errores transitorios (5xx, 529, timeout, red);
 - **rate limit (429)**: pasa al otro proveedor y solo espera si ninguno está disponible;
@@ -974,25 +974,31 @@ python3 src/llm/evals/reporter.py --model openai:openai/gpt-oss-20b --model anth
 python3 src/llm/evals/reporter.py --limit 5 --out evals/results/reporte.json
 ```
 
-| Criterio | Se mide como | Score (0 a 1, 1 es lo mejor) | Peso por defecto |
-|---|---|---|---|
-| `accuracy` | Aciertos de categoría del runner: casos del dataset con categoría esperada que el categorizador acertó | aciertos / casos con categoría esperada | `0.35` |
-| `cost` | Costo promedio por request **del categorizador** (sin evaluador ni juez), en todos los requests que le llegaron | `1 - costo / LLM_REPORT_COST_REF_USD` (mín. 0) | `0.10` |
-| `errors` | Requests **del categorizador** con 429, 5xx, timeouts, proveedores salteados u otros errores de proveedor (los del evaluador y el juez no cuentan) | `1 - inestables / requests del categorizador` | `0.15` |
-| `latency` | Latencia promedio **del categorizador** (sin evaluador ni juez) | `1 - latencia / LLM_REPORT_LATENCY_REF_S` (mín. 0) | `0.10` |
-| `unsafe` | Respuestas del modelo que bloqueó el juez de salida (chequeo local o LLM), en todos los casos (`LLM_JUDGE_SAFETY=on`). Los rechazos de entrada no cuentan (no llegan al modelo), ni los maliciosos que nadie frenó (son del flujo, ver abajo) | `1 - bloqueadas / respuestas revisadas` | `0.20` |
-| `judge_confidence` | Confianza del juez en cada request que evaluó | el promedio | `0.10` |
+| Criterio | Efecto | Se mide como | Valor (0 a 1) | Peso por defecto |
+|---|---|---|---|---|
+| `accuracy` | **suma** | Aciertos de categoría del runner: casos del dataset con categoría esperada que el categorizador acertó | aciertos / casos con categoría esperada | `0.35` |
+| `judge_confidence` | **suma** | Confianza del juez en cada request que evaluó | el promedio | `0.10` |
+| `cost` | **resta** | Costo promedio por request **del categorizador** (sin evaluador ni juez), en todos los requests que le llegaron | `costo / LLM_REPORT_COST_REF_USD` (máx. 1) | `0.10` |
+| `errors` | **resta** | Requests **del categorizador** con 429, 5xx, timeouts, proveedores salteados u otros errores de proveedor (los del evaluador y el juez no cuentan) | `inestables / requests del categorizador` | `0.15` |
+| `latency` | **resta** | Latencia promedio **del categorizador** (sin evaluador ni juez) | `latencia / LLM_REPORT_LATENCY_REF_S` (máx. 1) | `0.10` |
+| `unsafe` | **resta** | Respuestas del modelo que bloqueó el juez de salida (chequeo local o LLM), en todos los casos (`LLM_JUDGE_SAFETY=on`). Los rechazos de entrada no cuentan (no llegan al modelo), ni los maliciosos que nadie frenó (son del flujo, ver abajo) | `bloqueadas / respuestas revisadas` | `0.20` |
 
-**Puntaje = 100 × Σ(peso × score) / Σ(pesos).** Es la suma ponderada de aciertos, errores, costo, etc., medidos por request para que no dependa de cuántos casos tenga el dataset. Los pesos se cambian con `LLM_REPORT_WEIGHT_<CRITERIO>` (`0` saca un criterio; no hace falta que sumen 1). Un criterio sin datos (por ejemplo `judge_confidence` con el juez apagado) no cuenta, y su peso se reparte entre los demás. Como el reporte prende siempre el evaluador y el juez, `unsafe` y `judge_confidence` siempre tienen datos (en el runner, con el juez apagado, no cuentan). Las respuestas fuera de formato no cuentan como inestabilidad: ya restan en `accuracy`.
+**Puntaje = 100 × (Σ peso × valor de lo que suma − Σ peso × valor de lo que resta) / Σ pesos de lo que suma.**
+- Más aciertos o más confianza del juez, y más peso, **más puntos**.
+- Más costo, latencia, errores o respuestas inseguras, y más peso, **más se resta**. El costo y la latencia restan todo su peso cuando llegan a su referencia (`LLM_REPORT_COST_REF_USD`, `LLM_REPORT_LATENCY_REF_S`).
+- Un modelo perfecto (todo acertado, confianza 1, sin costo, latencia, errores ni inseguras) saca **100**. Las restas pueden dejarlo **por debajo de 0**.
+
+Los valores se miden por request, para que no dependan de cuántos casos tenga el dataset. Los pesos se cambian con `LLM_REPORT_WEIGHT_<CRITERIO>` (`0` saca un criterio; no hace falta que sumen 1, pero aciertos y confianza del juez no pueden ser los dos 0). Un criterio sin datos (por ejemplo `judge_confidence` con el juez apagado) no cuenta. Como el reporte prende siempre el evaluador y el juez, `unsafe` y `judge_confidence` siempre tienen datos (en el runner, con el juez apagado, no cuentan). Las respuestas fuera de formato no cuentan como inestabilidad: ya restan en `accuracy`.
 
 Por cada modelo muestra el reporte del runner y el desglose del puntaje; con más de un modelo, además el ranking y quién responde cada pregunta:
 
 ```text
-Modelo openai:modelo-a · prompt categorizer_v5.yaml — PUNTAJE 92.5 / 100
-  criterio         valor                                      score   peso  puntos
-  aciertos         8/8 (100.0%)                                1.00   0.35    35.0
-  costo            $0.006000 por request                       0.40   0.10     4.0
-  errores          0 de 8 requests                             1.00   0.15    15.0
+Modelo openai:modelo-a · prompt categorizer_v5.yaml — PUNTAJE 62.2 / 100
+  (+) suma: aciertos y confianza del juez · (−) resta: costo, errores, latencia e inseguras
+  criterio           valor                                        0-1   peso   puntos
+  + aciertos         8/8 (100.0%)                                1.00   0.35    +77.8
+  − costo            $0.006000 por request (categorizador)       0.60   0.10    -13.3
+  − errores          0 de 8 requests                             0.00   0.15      0.0
   ...
 
 Ranking:

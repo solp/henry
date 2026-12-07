@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-06 — Puntaje del reporter: lo bueno suma, lo malo resta
+
+- Antes cada criterio era un score de 0 a 1 donde 1 era lo mejor (el costo bajo también "sumaba"), y el puntaje era su promedio ponderado.
+- Ahora **suman** aciertos y confianza del juez (más valor y más peso, más puntos) y **restan** costo, errores, latencia e inseguras (más valor y más peso, más se resta). Costo y latencia restan todo su peso al llegar a su referencia.
+- Puntaje = 100 × (Σ lo que suma − Σ lo que resta) / Σ pesos de lo que suma: un modelo perfecto saca 100 y uno malo puede quedar por debajo de 0. El desglose muestra `+` / `−` por criterio y los puntos con signo.
+- `LLM_REPORT_WEIGHT_ACCURACY` y `_JUDGE_CONFIDENCE` no pueden ser los dos 0 (no habría nada que sume).
+
+**Tests:** 517 OK.
+
 ## 2026-12-06 — Métricas en src/llm/metrics/
 
 - El archivo de métricas por defecto pasa de `metrics/result.jsonl` a `src/llm/metrics/result.jsonl` (`DEFAULT_METRICS_FILE`, relativo a `project/`). Se movió el archivo existente, con todas sus filas.

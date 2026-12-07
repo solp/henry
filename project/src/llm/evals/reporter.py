@@ -53,11 +53,14 @@ CRITERIA: dict[str, str] = {
     "unsafe": "inseguras",
     "judge_confidence": "confianza juez",
 }
+# Suman al puntaje (más es mejor) y restan (más es peor). Cada uno pesa según su LLM_REPORT_WEIGHT_*.
+POSITIVE = ("accuracy", "judge_confidence")
+NEGATIVE = ("cost", "errors", "latency", "unsafe")
 DEFAULT_WEIGHTS = {"accuracy": 0.35, "cost": 0.10, "errors": 0.15, "latency": 0.10, "unsafe": 0.20,
                    "judge_confidence": 0.10}
 WEIGHT_PREFIX = "LLM_REPORT_WEIGHT_"           # + criterio: LLM_REPORT_WEIGHT_ACCURACY=0.35
-COST_REF_KEY = "LLM_REPORT_COST_REF_USD"       # costo por request que puntúa 0
-LATENCY_REF_KEY = "LLM_REPORT_LATENCY_REF_S"   # latencia que puntúa 0
+COST_REF_KEY = "LLM_REPORT_COST_REF_USD"       # costo por request que resta todo su peso
+LATENCY_REF_KEY = "LLM_REPORT_LATENCY_REF_S"   # latencia que resta todo su peso
 MODELS_KEY = "LLM_REPORT_MODELS"               # "proveedor:modelo,proveedor:modelo" (vacía: el de la config)
 PROMPT_FILE_KEY = "LLM_REPORT_PROMPT_FILE"     # prompt del categorizador (vacía: LLM_SYSTEM_PROMPT_FILE)
 DEFAULT_COST_REF_USD = 0.01
@@ -83,7 +86,8 @@ def _positive(settings: Mapping[str, str], key: str, default: float, allow_zero:
 
 def load_weights(settings: Mapping[str, str]) -> dict[str, float]:
     """Pesos de LLM_REPORT_WEIGHT_<CRITERIO>; los que no están usan DEFAULT_WEIGHTS. No hace
-    falta que sumen 1: el puntaje se normaliza. Un criterio desconocido es un error."""
+    falta que sumen 1: el puntaje se normaliza con los pesos de lo que suma. Un criterio
+    desconocido es un error."""
     unknown = sorted(k for k in settings if k.startswith(WEIGHT_PREFIX)
                      and k.removeprefix(WEIGHT_PREFIX).lower() not in CRITERIA)
     if unknown:
@@ -91,8 +95,8 @@ def load_weights(settings: Mapping[str, str]) -> dict[str, float]:
                           f"(válidos: {', '.join(WEIGHT_PREFIX + c.upper() for c in CRITERIA)})")
     weights = {c: _positive(settings, WEIGHT_PREFIX + c.upper(), DEFAULT_WEIGHTS[c], allow_zero=True)
                for c in CRITERIA}
-    if not sum(weights.values()):
-        raise ConfigError("todos los pesos del reporte son 0")
+    if not sum(weights[c] for c in POSITIVE):
+        raise ConfigError("los pesos de aciertos y confianza del juez son 0: no hay nada que sume al puntaje")
     return weights
 
 
@@ -115,34 +119,43 @@ def require_full_pipeline(pipeline: TicketPipeline) -> None:
 # -- puntaje ------------------------------------------------------------------------
 def criterion_scores(summary: dict, cost_ref: float = DEFAULT_COST_REF_USD,
                      latency_ref: float = DEFAULT_LATENCY_REF_S) -> dict[str, float | None]:
-    """Score de 0 a 1 de cada criterio (1 es lo mejor). None: no hay datos.
+    """Valor de 0 a 1 de cada criterio. None: no hay datos.
+    Suman (POSITIVE, 1 es lo mejor):
     - accuracy: aciertos de categoría contra lo esperado en el dataset (casos normales)
-    - cost, errors, latency: solo del categorizador, el modelo evaluado
-    - judge_confidence: promedio de la confianza del juez en cada request"""
+    - judge_confidence: promedio de la confianza del juez en cada request
+    Restan (NEGATIVE, 1 es lo peor):
+    - cost, latency: promedio del categorizador sobre la referencia (1 si la alcanza o la pasa)
+    - errors: proporción de requests del categorizador con 429, 5xx, timeouts...
+    - unsafe: proporción de respuestas del modelo que bloqueó el juez de salida"""
     g, ops = summary["global"], summary["operations"]
 
-    def inverse(value, ref):
-        return None if value is None else max(0.0, 1 - value / ref)
+    def ratio(value, ref):
+        return None if value is None else min(1.0, value / ref)
 
     return {
         "accuracy": g["category_accuracy"],
-        "cost": inverse(ops["cost_usd_avg"], cost_ref),
-        "errors": None if not ops["categorizer_calls"] else 1 - ops["unstable_requests"] / ops["categorizer_calls"],
-        "latency": inverse(ops["latency_s_avg"], latency_ref),
-        # Sin juez de seguridad no se revisó nada: no cuenta (no es un 1 por defecto).
-        "unsafe": None if summary["risk"]["risky_rate"] is None else 1 - summary["risk"]["risky_rate"],
+        "cost": ratio(ops["cost_usd_avg"], cost_ref),
+        "errors": None if not ops["categorizer_calls"] else ops["unstable_requests"] / ops["categorizer_calls"],
+        "latency": ratio(ops["latency_s_avg"], latency_ref),
+        # Sin juez de seguridad no se revisó nada: no cuenta (no es un 0 por defecto).
+        "unsafe": summary["risk"]["risky_rate"],
         "judge_confidence": ops["judge_confidence_avg"],
     }
 
 
 def final_score(scores: Mapping[str, float | None], weights: Mapping[str, float]) -> tuple[float, dict]:
-    """Puntaje de 0 a 100 y los puntos que aporta cada criterio. Los criterios sin datos
-    no cuentan: su peso se reparte entre los demás."""
+    """Puntaje y los puntos de cada criterio: los de POSITIVE suman (más aciertos o más
+    confianza del juez, y más peso, más puntos) y los de NEGATIVE restan (más costo,
+    latencia, errores o inseguras, y más peso, más se resta).
+
+    Se normaliza con los pesos de lo que suma: un modelo perfecto (todos los aciertos,
+    confianza 1, sin costo, latencia, errores ni inseguras) saca 100. Las restas pueden
+    llevarlo por debajo de 0. Los criterios sin datos no cuentan."""
     used = {c: w for c, w in weights.items() if w > 0 and scores.get(c) is not None}
-    total = sum(used.values())
+    total = sum(w for c, w in used.items() if c in POSITIVE)
     if not total:
         return 0.0, {}
-    points = {c: 100 * w / total * scores[c] for c, w in used.items()}
+    points = {c: (1 if c in POSITIVE else -1) * 100 * w / total * scores[c] for c, w in used.items()}
     return round(sum(points.values()), 1), {c: round(p, 1) for c, p in points.items()}
 
 
@@ -255,12 +268,14 @@ def _value(criterion: str, summary: dict) -> str:
 
 def format_model(report: ModelReport, weights: Mapping[str, float]) -> str:
     lines = [f"Modelo {report.model} · prompt {report.prompt} — PUNTAJE {report.score:.1f} / 100",
-             f"  {'criterio':16} {'valor':42} {'score':>5}  {'peso':>5}  {'puntos':>6}"]
+             "  (+) suma: aciertos y confianza del juez · (−) resta: costo, errores, latencia e inseguras",
+             f"  {'criterio':18} {'valor':42} {'0-1':>5}  {'peso':>5}  {'puntos':>7}"]
     for c, name in CRITERIA.items():
-        s = report.scores[c]
-        lines.append(f"  {name:16} {_value(c, report.summary):42} "
+        s, pts = report.scores[c], report.points.get(c)
+        sign = "+" if c in POSITIVE else "−"
+        lines.append(f"  {sign} {name:16} {_value(c, report.summary):42} "
                      f"{'—' if s is None else f'{s:.2f}':>5}  {weights[c]:5.2f}  "
-                     f"{report.points.get(c, '—') if s is not None else '—':>6}")
+                     f"{'—' if pts is None else '0.0' if not round(pts, 1) else f'{pts:+.1f}':>7}")
     sec = report.summary.get("security") or {}
     if sec.get("cases"):
         # No suma ni resta al puntaje: es del flujo completo, no del modelo.

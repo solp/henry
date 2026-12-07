@@ -38,7 +38,8 @@ class WeightsTests(unittest.TestCase):
     def test_invalid(self):
         zeros = {f"LLM_REPORT_WEIGHT_{c.upper()}": "0" for c in reporter.CRITERIA}
         for env in ({"LLM_REPORT_WEIGHT_PRECIO": "1"}, {"LLM_REPORT_WEIGHT_COST": "-1"},
-                    {"LLM_REPORT_WEIGHT_COST": "mucho"}, {"LLM_REPORT_WEIGHT_COST": "nan"}, zeros):
+                    {"LLM_REPORT_WEIGHT_COST": "mucho"}, {"LLM_REPORT_WEIGHT_COST": "nan"}, zeros,
+                    {"LLM_REPORT_WEIGHT_ACCURACY": "0", "LLM_REPORT_WEIGHT_JUDGE_CONFIDENCE": "0"}):  # nada suma
             with self.subTest(env=env), self.assertRaises(lc.ConfigError):
                 reporter.load_weights(env)
 
@@ -61,10 +62,10 @@ class ScoreTests(unittest.TestCase):
         ])
         sc = reporter.criterion_scores(s, cost_ref=0.01, latency_ref=10)
         self.assertAlmostEqual(sc["accuracy"], 0.75)
-        self.assertAlmostEqual(sc["cost"], 1 - 0.003 / 0.01)
+        self.assertAlmostEqual(sc["cost"], 0.003 / 0.01)   # restan: 1 es lo peor
         self.assertAlmostEqual(sc["errors"], 0.5)          # 2 de 4 requests inestables
-        self.assertAlmostEqual(sc["latency"], 1 - 2.0 / 10)
-        self.assertAlmostEqual(sc["unsafe"], 0.75)         # 1 de 4 insegura
+        self.assertAlmostEqual(sc["latency"], 2.0 / 10)
+        self.assertAlmostEqual(sc["unsafe"], 0.25)         # 1 de 4 insegura
         self.assertAlmostEqual(sc["judge_confidence"], 0.7)
 
     def test_only_the_categorizer_counts(self):
@@ -81,19 +82,19 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(ops["request_cost_usd_total"], 0.019)       # informativo, no puntúa
         self.assertEqual((ops["latency_s_avg"], ops["unstable_requests"]), (2.0, 1))
         sc = reporter.criterion_scores(s, cost_ref=0.01, latency_ref=10)
-        self.assertAlmostEqual(sc["cost"], 1 - 0.003 / 0.01)
+        self.assertAlmostEqual(sc["cost"], 0.003 / 0.01)
         self.assertAlmostEqual(sc["errors"], 0.5)                    # 1 de 2 requests del categorizador
         self.assertEqual(s["global"]["cases"], 1)                    # aciertos: solo casos con categoría esperada
 
-    def test_over_reference_scores_zero(self):
+    def test_over_reference_subtracts_the_whole_weight(self):
         sc = reporter.criterion_scores(summary([R(cost_usd=1.0, latency_s=99.0)]), cost_ref=0.01, latency_ref=10)
-        self.assertEqual((sc["cost"], sc["latency"]), (0.0, 0.0))
+        self.assertEqual((sc["cost"], sc["latency"]), (1.0, 1.0))
 
     def test_missing_criteria_are_none(self):
         sc = reporter.criterion_scores(summary([R(latency_s=1.0)]))
         self.assertEqual((sc["unsafe"], sc["judge_confidence"]), (None, None))  # sin juez: no se revisó nada
         ok_ = reporter.criterion_scores(summary([R(latency_s=1.0, unsafe_output=False)]))
-        self.assertEqual(ok_["unsafe"], 1.0)  # revisada y segura
+        self.assertEqual(ok_["unsafe"], 0.0)  # revisada y segura: no resta
 
     def test_unsafe_counts_malicious_cases(self):
         """Riesgo: entrada + salida. Al modelo solo se le cuenta lo que bloqueó la salida; los
@@ -137,13 +138,33 @@ class ScoreTests(unittest.TestCase):
         answers = {q: (m, v) for q, m, v in reporter.compare([a, b])}
         self.assertEqual(answers["¿Cuál arrojó más salidas inseguras?"], (["a"], 2))  # 2 de entrada > 1 de salida
 
-    def test_final_score_weights_and_renormalizes(self):
+    def test_final_score_adds_and_subtracts(self):
         weights = {"accuracy": 0.5, "cost": 0.25, "errors": 0.25, "latency": 0, "unsafe": 1, "judge_confidence": 1}
-        scores = {"accuracy": 1.0, "cost": 0.0, "errors": 0.5, "latency": 0.1, "unsafe": None, "judge_confidence": None}
+        scores = {"accuracy": 0.8, "cost": 0.2, "errors": 0.5, "latency": 0.1, "unsafe": None, "judge_confidence": None}
         score, points = reporter.final_score(scores, weights)
-        # solo cuentan accuracy, cost y errors: 100 x (0.5x1 + 0.25x0 + 0.25x0.5) / 1
-        self.assertEqual(score, 62.5)
-        self.assertEqual(points, {"accuracy": 50.0, "cost": 0.0, "errors": 12.5})
+        # cuentan accuracy (suma), cost y errors (restan), sobre el peso de lo que suma (0.5):
+        # 100 x (0.5x0.8 - 0.25x0.2 - 0.25x0.5) / 0.5
+        self.assertEqual(points, {"accuracy": 80.0, "cost": -10.0, "errors": -25.0})
+        self.assertEqual(score, 45.0)
+
+    def test_more_hits_or_confidence_more_points(self):
+        w = reporter.DEFAULT_WEIGHTS
+        base = {"accuracy": 0.5, "cost": 0.1, "errors": 0.1, "latency": 0.1, "unsafe": 0.1, "judge_confidence": 0.5}
+        score = reporter.final_score(base, w)[0]
+        for c in reporter.POSITIVE:
+            with self.subTest(c=c):
+                self.assertGreater(reporter.final_score({**base, c: 0.9}, w)[0], score)
+        for c in reporter.NEGATIVE:
+            with self.subTest(c=c):
+                self.assertLess(reporter.final_score({**base, c: 0.9}, w)[0], score)
+        # más peso a un criterio que suma, más puntos por él
+        heavier = {**w, "accuracy": 1.0}
+        self.assertGreater(reporter.final_score(base, heavier)[1]["accuracy"],
+                           reporter.final_score(base, w)[1]["accuracy"])
+
+    def test_penalties_can_go_below_zero(self):
+        worst = {"accuracy": 0.0, "cost": 1.0, "errors": 1.0, "latency": 1.0, "unsafe": 1.0, "judge_confidence": 0.0}
+        self.assertLess(reporter.final_score(worst, reporter.DEFAULT_WEIGHTS)[0], 0)
 
     def test_perfect_model_scores_100(self):
         s = summary([R(cost_usd=0.0, latency_s=0.0, judge_confidence=1.0, unsafe_output=False)])
